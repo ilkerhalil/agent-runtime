@@ -87,7 +87,9 @@ def _run_loop(
             spans.append({
                 "span_id": uuid.uuid4().hex[:16], "parent_span_id": run_span_id,
                 "name": f"tool.{tool_name}", "kind": "tool", "start_ns": t_start, "end_ns": t_end,
-                "status": "ok", "attributes": {"tool": tool_name, "decision": "allow", "fields": payload.get("fields", [])},
+                "status": "ok", "attributes": {"tool": tool_name, "decision": "allow",
+                                               "gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": tool_name,
+                                               "fields": payload.get("fields", [])},
             })
             messages.append({"role": "tool", "tool_call_id": call_id, "name": tool_name,
                              "content": json.dumps(payload, ensure_ascii=False)})
@@ -133,6 +135,9 @@ def _run_loop(
             "name": "model.complete", "kind": "model", "start_ns": start, "end_ns": end,
             "status": "ok",
             "attributes": {
+                "gen_ai.operation.name": "chat",
+                "gen_ai.system": "gateway",
+                "gen_ai.request.model": reply.get("model", manifest.get("model")),
                 "model": reply.get("model", manifest.get("model")),
                 "prompt_tokens": int(usage.get("prompt_tokens", 0) or 0),
                 "completion_tokens": int(usage.get("completion_tokens", 0) or 0),
@@ -176,7 +181,9 @@ def _run_loop(
                     "span_id": uuid.uuid4().hex[:16], "parent_span_id": run_span_id,
                     "name": f"tool.{tool_name}", "kind": "tool", "start_ns": t_start, "end_ns": t_end,
                     "status": "ok",
-                    "attributes": {"tool": tool_name, "decision": "allow", "fields": payload.get("fields", [])},
+                    "attributes": {"tool": tool_name, "decision": "allow",
+                                   "gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": tool_name,
+                                   "fields": payload.get("fields", [])},
                 })
                 messages.append({
                     "role": "tool", "tool_call_id": call.get("id", ""), "name": tool_name,
@@ -223,7 +230,8 @@ def _run_loop(
         "span_id": run_span_id, "parent_span_id": None, "name": "agent.run", "kind": "control",
         "start_ns": t_run_start, "end_ns": time.time_ns(),
         "status": "ok" if status == "tamamlandi" else ("approval_required" if status == "onay_bekliyor" else "error"),
-        "attributes": {"agent": agent, "environment": environment, "steps": steps, "status": status},
+        "attributes": {"gen_ai.operation.name": "invoke_agent", "gen_ai.agent.name": agent,
+                       "agent": agent, "environment": environment, "steps": steps, "status": status},
     })
     _finish(
         con, trace_id, status, result, error, steps, approval,

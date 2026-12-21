@@ -9,14 +9,41 @@ with the one-time approval id.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import time
 import uuid
 from typing import Any
 
+import httpx
+
 from .clients import GatewayClient, GatewayError, OpsClient
 
 TERMINAL = {"tamamlandi", "basarisiz", "durduruldu", "iptal_edildi", "reddedildi", "onay_bekliyor"}
+
+
+def _emit_otel(ops: OpsClient, trace_id: str, spans: list[dict[str, Any]]) -> None:
+    """Optional OTLP/HTTP JSON export (GenAI semantic conventions) to OTEL_EXPORTER_OTLP_ENDPOINT."""
+    endpoint = os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT", "").rstrip("/")
+    if not endpoint or not spans:
+        return
+    otlp_spans = []
+    for s in spans:
+        attributes = [{"key": "aplat.trace_id", "value": {"stringValue": trace_id}}]
+        for key, value in (s.get("attributes") or {}).items():
+            attributes.append({"key": str(key), "value": {"stringValue": str(value)}})
+        otlp_spans.append({
+            "traceId": trace_id, "spanId": s.get("span_id", ""), "parentSpanId": s.get("parent_span_id") or "",
+            "name": s.get("name", "span"), "kind": 1,
+            "startTimeUnixNano": str(s.get("start_ns", 0)), "endTimeUnixNano": str(s.get("end_ns", 0)),
+            "attributes": attributes,
+            "status": {"code": 2 if s.get("status") == "error" else 1},
+        })
+    try:
+        with httpx.Client(timeout=2.0) as client:
+            client.post(endpoint + "/v1/traces", json={"resourceSpans": [{"scopeSpans": [{"spans": otlp_spans}]}]})
+    except Exception:  # noqa: BLE001 - exporter must not fail the run
+        pass
 
 
 def _finish(
@@ -233,12 +260,13 @@ def _run_loop(
         "attributes": {"gen_ai.operation.name": "invoke_agent", "gen_ai.agent.name": agent,
                        "agent": agent, "environment": environment, "steps": steps, "status": status},
     })
+    ops.emit_spans(trace_id, spans)
+    _emit_otel(ops, trace_id, spans)
     _finish(
         con, trace_id, status, result, error, steps, approval,
         json.dumps(state, ensure_ascii=False) if state else None,
     )
     con.close()
-    ops.emit_spans(trace_id, spans)
     ops.set_status(trace_id, status)
 
 
@@ -257,6 +285,7 @@ def execute_run(
     pilot_group: str | None,
     max_steps: int = 4,
     model: str | None = None,
+    chain: list[str] | None = None,
 ) -> None:
     manifest = {**manifest, "agent": agent}
     if model:
@@ -273,6 +302,7 @@ def execute_run(
         "environment": environment,
         "on_behalf": on_behalf,
         "pilot_group": pilot_group,
+        "chain": chain or [agent],
         "batch_records": 0,
     }
     _run_loop(

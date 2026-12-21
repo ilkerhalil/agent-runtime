@@ -141,6 +141,7 @@ def start_run(body: RunIn) -> Any:
             "pilot_group": body.pilot_group,
             "max_steps": body.max_steps,
             "model": body.model,
+            "chain": body.chain or [body.agent],
         },
         daemon=True,
     )

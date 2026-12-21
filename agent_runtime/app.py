@@ -15,7 +15,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from .clients import GatewayClient, OpsClient
-from .engine import TERMINAL, execute_run
+from .engine import TERMINAL, execute_run, resume_run
 
 app = FastAPI(title="agent-runtime", version="0.1.0")
 
@@ -40,10 +40,14 @@ def connect() -> sqlite3.Connection:
             steps INTEGER NOT NULL DEFAULT 0,
             approval_json TEXT,
             cancel_requested INTEGER NOT NULL DEFAULT 0,
-            created_at REAL NOT NULL
+            created_at REAL NOT NULL,
+            state_json TEXT
         );
         """
     )
+    columns = [row[1] for row in con.execute("PRAGMA table_info(run)").fetchall()]
+    if "state_json" not in columns:
+        con.execute("ALTER TABLE run ADD COLUMN state_json TEXT")
     return con
 
 
@@ -154,6 +158,34 @@ def get_run(trace_id: str) -> Any:
         return _row_dict(row)
     finally:
         con.close()
+
+
+class ResumeIn(BaseModel):
+    approval_id: str = Field(min_length=1)
+
+
+@app.post("/v1/runs/{trace_id}/resume", status_code=202)
+def resume(trace_id: str, body: ResumeIn) -> Any:
+    con = connect()
+    try:
+        row = con.execute("SELECT * FROM run WHERE trace_id=?", (trace_id,)).fetchone()
+        if row is None:
+            return JSONResponse(status_code=404, content={"error": "run_not_found", "trace_id": trace_id})
+        if row["status"] != "onay_bekliyor":
+            return JSONResponse(status_code=409, content={"error": "run_not_waiting_for_approval", "status": row["status"]})
+        # Leave status `onay_bekliyor` until resume_run claims it (it checks that state).
+        con.execute("UPDATE run SET cancel_requested=0 WHERE trace_id=?", (trace_id,))
+        con.commit()
+    finally:
+        con.close()
+    thread = threading.Thread(
+        target=resume_run,
+        args=(connect, trace_id, gateway_client(), ops_client()),
+        kwargs={"approval_id": body.approval_id},
+        daemon=True,
+    )
+    thread.start()
+    return {"trace_id": trace_id, "status": "calisiyor"}
 
 
 @app.post("/v1/runs/{trace_id}/cancel")

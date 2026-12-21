@@ -1,4 +1,10 @@
-"""The run loop: messages -> gateway model -> gateway tool -> repeat."""
+"""The run loop: messages -> gateway model -> gateway tool -> repeat.
+
+A tool call that needs human approval suspends the run (`onay_bekliyor`): the loop
+state (messages, pending call, context) is stored in `run.state_json`, no model or
+tool is called while waiting, and `resume_run` continues from the same pending call
+with the one-time approval id.
+"""
 
 from __future__ import annotations
 
@@ -10,61 +16,95 @@ from typing import Any
 
 from .clients import GatewayClient, GatewayError, OpsClient
 
-TERMINAL = {"tamamlandi", "basarisiz", "durduruldu", "iptal_edildi", "onay_bekliyor"}
+TERMINAL = {"tamamlandi", "basarisiz", "durduruldu", "iptal_edildi", "reddedildi", "onay_bekliyor"}
 
 
-def _finish(con: sqlite3.Connection, trace_id: str, status: str, result: str | None, error: str | None, steps: int, approval: dict[str, Any] | None = None) -> None:
+def _finish(
+    con: sqlite3.Connection,
+    trace_id: str,
+    status: str,
+    result: str | None,
+    error: str | None,
+    steps: int,
+    approval: dict[str, Any] | None = None,
+    state_json: str | None = None,
+) -> None:
     con.execute(
-        "UPDATE run SET status=?, result=?, error=?, steps=?, approval_json=? WHERE trace_id=?",
-        (status, result, error, steps, json.dumps(approval, ensure_ascii=False) if approval else None, trace_id),
+        "UPDATE run SET status=?, result=?, error=?, steps=?, approval_json=?, state_json=? WHERE trace_id=?",
+        (
+            status,
+            result,
+            error,
+            steps,
+            json.dumps(approval, ensure_ascii=False) if approval else None,
+            state_json,
+            trace_id,
+        ),
     )
     con.commit()
 
 
-def execute_run(
+def _call_tool(gateway: Any, trace_id: str, agent: str, manifest: dict[str, Any],
+               tool: str, args: dict[str, Any], context: dict[str, Any], approval_id: str | None) -> dict[str, Any]:
+    if approval_id:
+        return gateway.call_tool(trace_id, agent, manifest, tool, args, context, approval_id=approval_id)
+    return gateway.call_tool(trace_id, agent, manifest, tool, args, context)
+
+
+def _run_loop(
     con_factory: Any,
     trace_id: str,
-    gateway: GatewayClient,
+    gateway: Any,
     ops: OpsClient,
     *,
     agent: str,
     manifest: dict[str, Any],
-    prompt: str,
-    input_text: str,
     environment: str,
-    on_behalf: dict[str, Any],
     pilot_group: str | None,
-    max_steps: int = 4,
-    model: str | None = None,
+    max_steps: int,
+    messages: list[dict[str, Any]],
+    context: dict[str, Any],
+    steps: int = 0,
+    pending: dict[str, Any] | None = None,
+    approval_id: str | None = None,
 ) -> None:
-    manifest = {**manifest, "agent": agent}
-    if model:
-        manifest["model"] = model
-    con = con_factory()
-    con.execute("UPDATE run SET status='calisiyor' WHERE trace_id=?", (trace_id,))
-    con.commit()
-    con.close()
-
     run_span_id = uuid.uuid4().hex[:16]
     t_run_start = time.time_ns()
     spans: list[dict[str, Any]] = []
-    messages: list[dict[str, Any]] = [
-        {"role": "system", "content": prompt},
-        {"role": "user", "content": input_text},
-    ]
-    context: dict[str, Any] = {
-        "environment": environment,
-        "on_behalf": on_behalf,
-        "pilot_group": pilot_group,
-        "batch_records": 0,
-    }
     status = "calisiyor"
     result: str | None = None
     error: str | None = None
     approval: dict[str, Any] | None = None
-    steps = 0
+    state: dict[str, Any] | None = None
 
-    for _ in range(max(1, max_steps)):
+    # Resume an approval-blocked run: execute the pending call with the approval id first.
+    if pending:
+        tool_name, args, call_id = pending["name"], pending.get("args") or {}, pending.get("id", "")
+        t_start = time.time_ns()
+        try:
+            payload = _call_tool(gateway, trace_id, agent, manifest, tool_name, args, context, approval_id)
+            t_end = time.time_ns()
+            spans.append({
+                "span_id": uuid.uuid4().hex[:16], "parent_span_id": run_span_id,
+                "name": f"tool.{tool_name}", "kind": "tool", "start_ns": t_start, "end_ns": t_end,
+                "status": "ok", "attributes": {"tool": tool_name, "decision": "allow", "fields": payload.get("fields", [])},
+            })
+            messages.append({"role": "tool", "tool_call_id": call_id, "name": tool_name,
+                             "content": json.dumps(payload, ensure_ascii=False)})
+        except GatewayError as exc:
+            t_end = time.time_ns()
+            body = exc.body
+            decision = body.get("decision", "deny")
+            spans.append({
+                "span_id": uuid.uuid4().hex[:16], "parent_span_id": run_span_id,
+                "name": f"tool.{tool_name}", "kind": "tool", "start_ns": t_start, "end_ns": t_end,
+                "status": "error", "attributes": {"tool": tool_name, "decision": decision,
+                                                  "rule": body.get("rule"), "message": body.get("message")},
+            })
+            messages.append({"role": "tool", "tool_call_id": call_id, "name": tool_name,
+                             "content": json.dumps({"decision": "deny", "rule": body.get("rule"), "message": body.get("message")}, ensure_ascii=False)})
+
+    for _ in range(max(0, max_steps - steps)):
         con = con_factory()
         cancel = con.execute("SELECT cancel_requested FROM run WHERE trace_id=?", (trace_id,)).fetchone()
         con.close()
@@ -130,7 +170,7 @@ def execute_run(
                 args = {"value": args}
             t_start = time.time_ns()
             try:
-                payload = gateway.call_tool(trace_id, agent, manifest, tool_name, args, context)
+                payload = _call_tool(gateway, trace_id, agent, manifest, tool_name, args, context, None)
                 t_end = time.time_ns()
                 spans.append({
                     "span_id": uuid.uuid4().hex[:16], "parent_span_id": run_span_id,
@@ -157,6 +197,12 @@ def execute_run(
                 if decision == "approval_required":
                     status = "onay_bekliyor"
                     approval = exc.body
+                    state = {
+                        "messages": messages, "context": context,
+                        "pending": {"id": call.get("id", ""), "name": tool_name, "args": args},
+                        "steps": steps, "manifest": manifest, "agent": agent,
+                        "environment": environment, "max_steps": max_steps,
+                    }
                     stop_loop = True
                     break
                 messages.append({
@@ -175,10 +221,85 @@ def execute_run(
         status = "iptal_edildi"
     spans.append({
         "span_id": run_span_id, "parent_span_id": None, "name": "agent.run", "kind": "control",
-        "start_ns": t_run_start, "end_ns": time.time_ns(), "status": "ok" if status == "tamamlandi" else "error",
+        "start_ns": t_run_start, "end_ns": time.time_ns(),
+        "status": "ok" if status == "tamamlandi" else ("approval_required" if status == "onay_bekliyor" else "error"),
         "attributes": {"agent": agent, "environment": environment, "steps": steps, "status": status},
     })
-    _finish(con, trace_id, status, result, error, steps, approval)
+    _finish(
+        con, trace_id, status, result, error, steps, approval,
+        json.dumps(state, ensure_ascii=False) if state else None,
+    )
     con.close()
     ops.emit_spans(trace_id, spans)
     ops.set_status(trace_id, status)
+
+
+def execute_run(
+    con_factory: Any,
+    trace_id: str,
+    gateway: GatewayClient,
+    ops: OpsClient,
+    *,
+    agent: str,
+    manifest: dict[str, Any],
+    prompt: str,
+    input_text: str,
+    environment: str,
+    on_behalf: dict[str, Any],
+    pilot_group: str | None,
+    max_steps: int = 4,
+    model: str | None = None,
+) -> None:
+    manifest = {**manifest, "agent": agent}
+    if model:
+        manifest["model"] = model
+    con = con_factory()
+    con.execute("UPDATE run SET status='calisiyor' WHERE trace_id=?", (trace_id,))
+    con.commit()
+    con.close()
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": prompt},
+        {"role": "user", "content": input_text},
+    ]
+    context: dict[str, Any] = {
+        "environment": environment,
+        "on_behalf": on_behalf,
+        "pilot_group": pilot_group,
+        "batch_records": 0,
+    }
+    _run_loop(
+        con_factory, trace_id, gateway, ops, agent=agent, manifest=manifest,
+        environment=environment, pilot_group=pilot_group, max_steps=max_steps,
+        messages=messages, context=context,
+    )
+
+
+def resume_run(
+    con_factory: Any,
+    trace_id: str,
+    gateway: GatewayClient,
+    ops: OpsClient,
+    *,
+    approval_id: str,
+) -> bool:
+    """Continue a run suspended on `onay_bekliyor` with a one-time approval."""
+    con = con_factory()
+    row = con.execute("SELECT * FROM run WHERE trace_id=?", (trace_id,)).fetchone()
+    if row is None or row["status"] != "onay_bekliyor" or not row["state_json"]:
+        con.close()
+        return False
+    state = json.loads(row["state_json"])
+    con.execute(
+        "UPDATE run SET status='calisiyor', approval_json=NULL, state_json=NULL WHERE trace_id=?",
+        (trace_id,),
+    )
+    con.commit()
+    con.close()
+    _run_loop(
+        con_factory, trace_id, gateway, ops,
+        agent=state["agent"], manifest=state["manifest"],
+        environment=state.get("environment", "pilot"), pilot_group=state.get("context", {}).get("pilot_group"),
+        max_steps=int(state.get("max_steps", 4)), messages=state["messages"], context=state.get("context", {}),
+        steps=int(state.get("steps", 0)), pending=state.get("pending"), approval_id=approval_id,
+    )
+    return True

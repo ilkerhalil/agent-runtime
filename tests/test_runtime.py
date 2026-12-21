@@ -3,7 +3,8 @@ from __future__ import annotations
 import json
 
 from agent_runtime.app import connect
-from agent_runtime.engine import execute_run
+from agent_runtime.clients import GatewayError
+from agent_runtime.engine import execute_run, resume_run
 
 
 class FakeGateway:
@@ -73,6 +74,53 @@ def test_run_loop_uses_gateway_only_and_emits_trace(tmp_path, monkeypatch):
     names = [s["name"] for s in ops.spans[1]]
     assert "agent.run" in names and "model.complete" in names and "tool.card.ekstre_getir" in names
     assert ops.status == (trace, "tamamlandi")
+
+
+def test_approval_pauses_and_resume_continues_with_one_time_id(tmp_path, monkeypatch):
+    trace = _prepare(tmp_path, monkeypatch, trace="tkp_approval")
+
+    class ApprovalGateway:
+        def __init__(self):
+            self.approval_ids = []
+            self.tools = 0
+
+        def complete(self, trace_id, agent, manifest, messages):
+            if messages[-1].get("role") == "tool":
+                return {"message": {"role": "assistant", "content": "Taksit planı açıldı: aylık 2.000 TL.", "tool_calls": []},
+                        "usage": {"prompt_tokens": 100, "completion_tokens": 20}, "model": "stub"}
+            return {"message": {"role": "assistant", "content": None,
+                                "tool_calls": [{"id": "call_t", "name": "card.taksitlendir", "arguments": {"harcama": 12000, "taksit": 6}}]},
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 20}, "model": "stub"}
+
+        def call_tool(self, trace_id, agent, manifest, tool, args, context, approval_id=None):
+            self.tools += 1
+            if not approval_id:
+                raise GatewayError(409, {"decision": "approval_required", "rule": "2", "message": "onay istiyor",
+                                         "args_digest": "sha256:" + "f" * 64, "tool": tool, "args": args})
+            self.approval_ids.append(approval_id)
+            return {"decision": "allow", "rule": None, "tool": tool, "fields": ["plan", "aylik"],
+                    "result": {"plan": "12.000 TL 6 taksit", "aylik": "2.000 TL"}}
+
+    gateway, ops = ApprovalGateway(), FakeOps()
+    execute_run(connect, trace, gateway, ops, agent="claim-taksit",
+                manifest={"tools": ["card.taksitlendir"], "risk_level": 2, "model": "stub"},
+                prompt="p", input_text="Bu harcamayı 6 taksite böl", environment="pilot",
+                on_behalf={"type": "employee", "id": "ayse"}, pilot_group=None)
+    con = connect()
+    row = con.execute("SELECT * FROM run WHERE trace_id=?", (trace,)).fetchone()
+    con.close()
+    assert row["status"] == "onay_bekliyor"
+    assert json.loads(row["approval_json"])["tool"] == "card.taksitlendir" and row["state_json"]
+    assert gateway.tools == 1
+
+    assert resume_run(connect, trace, gateway, ops, approval_id="apr_test123") is True
+    con = connect()
+    row = con.execute("SELECT * FROM run WHERE trace_id=?", (trace,)).fetchone()
+    con.close()
+    assert row["status"] == "tamamlandi"
+    assert "2.000 TL" in row["result"]
+    assert gateway.approval_ids == ["apr_test123"]
+    assert not row["state_json"]
 
 
 def test_cancelled_run_never_calls_gateway(tmp_path, monkeypatch):

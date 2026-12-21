@@ -46,18 +46,19 @@ class GatewayClient:
         tool: str,
         args: dict[str, Any],
         context: dict[str, Any],
+        approval_id: str | None = None,
     ) -> dict[str, Any]:
-        return self._post(
-            "/v1/tools/call",
-            {
-                "trace_id": trace_id,
-                "agent": agent,
-                "manifest": manifest,
-                "tool": tool,
-                "args": args,
-                "context": context,
-            },
-        )
+        payload: dict[str, Any] = {
+            "trace_id": trace_id,
+            "agent": agent,
+            "manifest": manifest,
+            "tool": tool,
+            "args": args,
+            "context": context,
+        }
+        if approval_id:
+            payload["approval_id"] = approval_id
+        return self._post("/v1/tools/call", payload)
 
 
 class OpsClient:

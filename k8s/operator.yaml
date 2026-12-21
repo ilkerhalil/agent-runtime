@@ -1,0 +1,43 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aplat-operator
+  namespace: aplat-operator
+  labels:
+    app.kubernetes.io/name: aplat-operator
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: aplat-operator
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: aplat-operator
+    spec:
+      serviceAccountName: aplat-operator
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: operator
+          image: aplat-operator:local
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-m", "agent_runtime.k8s_operator"]
+          args: ["--interval", "1.0"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 48Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi

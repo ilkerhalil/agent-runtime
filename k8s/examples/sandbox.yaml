@@ -1,0 +1,12 @@
+apiVersion: platform.aplat.local/v1alpha1
+kind: AgentSandbox
+metadata:
+  name: demo-sandbox
+  namespace: aplat-sandbox
+spec:
+  agent: claim-triage
+  traceId: tkp_k8s_demo
+  image: aplat-runtime:local
+  gatewayImage: aplat-gateway:local
+  modelMode: stub
+  ttlSeconds: 900

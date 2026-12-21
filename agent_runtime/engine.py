@@ -17,6 +17,7 @@ from typing import Any
 
 import httpx
 
+from . import memory
 from .clients import GatewayClient, GatewayError, OpsClient
 
 TERMINAL = {"tamamlandi", "basarisiz", "durduruldu", "iptal_edildi", "reddedildi", "onay_bekliyor"}
@@ -94,6 +95,7 @@ def _run_loop(
     steps: int = 0,
     pending: dict[str, Any] | None = None,
     approval_id: str | None = None,
+    session_id: str | None = None,
 ) -> None:
     run_span_id = uuid.uuid4().hex[:16]
     t_run_start = time.time_ns()
@@ -236,6 +238,7 @@ def _run_loop(
                         "pending": {"id": call.get("id", ""), "name": tool_name, "args": args},
                         "steps": steps, "manifest": manifest, "agent": agent,
                         "environment": environment, "max_steps": max_steps,
+                        "session_id": session_id,
                     }
                     stop_loop = True
                     break
@@ -253,6 +256,8 @@ def _run_loop(
     cancel = con.execute("SELECT cancel_requested FROM run WHERE trace_id=?", (trace_id,)).fetchone()
     if cancel and cancel["cancel_requested"] and status not in {"onay_bekliyor", "iptal_edildi"}:
         status = "iptal_edildi"
+    if session_id and status == "tamamlandi":
+        memory.save_transcript(con, session_id, agent, messages)
     spans.append({
         "span_id": run_span_id, "parent_span_id": None, "name": "agent.run", "kind": "control",
         "start_ns": t_run_start, "end_ns": time.time_ns(),
@@ -286,6 +291,7 @@ def execute_run(
     max_steps: int = 4,
     model: str | None = None,
     chain: list[str] | None = None,
+    session_id: str | None = None,
 ) -> None:
     manifest = {**manifest, "agent": agent}
     if model:
@@ -293,9 +299,16 @@ def execute_run(
     con = con_factory()
     con.execute("UPDATE run SET status='calisiyor' WHERE trace_id=?", (trace_id,))
     con.commit()
+    history = memory.get_history(con, session_id, agent) if session_id else []
+    remembered = memory.memory_for(con, session_id, agent) if session_id else {}
     con.close()
+    system_content = prompt
+    if remembered:
+        lines = "\n".join(f"- {key}: {value}" for key, value in sorted(remembered.items()))
+        system_content = f"{prompt}\n\n## Session memory\n{lines}"
     messages: list[dict[str, Any]] = [
-        {"role": "system", "content": prompt},
+        {"role": "system", "content": system_content},
+        *history,
         {"role": "user", "content": input_text},
     ]
     context: dict[str, Any] = {
@@ -308,7 +321,7 @@ def execute_run(
     _run_loop(
         con_factory, trace_id, gateway, ops, agent=agent, manifest=manifest,
         environment=environment, pilot_group=pilot_group, max_steps=max_steps,
-        messages=messages, context=context,
+        messages=messages, context=context, session_id=session_id,
     )
 
 
@@ -339,5 +352,6 @@ def resume_run(
         environment=state.get("environment", "pilot"), pilot_group=state.get("context", {}).get("pilot_group"),
         max_steps=int(state.get("max_steps", 4)), messages=state["messages"], context=state.get("context", {}),
         steps=int(state.get("steps", 0)), pending=state.get("pending"), approval_id=approval_id,
+        session_id=state.get("session_id"),
     )
     return True

@@ -14,6 +14,7 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from . import memory
 from .clients import GatewayClient, OpsClient
 from .engine import TERMINAL, execute_run, resume_run
 
@@ -41,13 +42,17 @@ def connect() -> sqlite3.Connection:
             approval_json TEXT,
             cancel_requested INTEGER NOT NULL DEFAULT 0,
             created_at REAL NOT NULL,
-            state_json TEXT
+            state_json TEXT,
+            session_id TEXT
         );
         """
     )
     columns = [row[1] for row in con.execute("PRAGMA table_info(run)").fetchall()]
     if "state_json" not in columns:
         con.execute("ALTER TABLE run ADD COLUMN state_json TEXT")
+    if "session_id" not in columns:
+        con.execute("ALTER TABLE run ADD COLUMN session_id TEXT")
+    memory.ensure_schema(con)
     return con
 
 
@@ -75,6 +80,7 @@ class RunIn(BaseModel):
     chain: list[str] = Field(default_factory=list)
     max_steps: int = 4
     model: str | None = None
+    session_id: str | None = None
 
 
 def _row_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -89,6 +95,7 @@ def _row_dict(row: sqlite3.Row) -> dict[str, Any]:
         "steps": row["steps"],
         "approval": json.loads(row["approval_json"]) if row["approval_json"] else None,
         "cancel_requested": bool(row["cancel_requested"]),
+        "session_id": row["session_id"] if "session_id" in row.keys() else None,
     }
 
 
@@ -105,8 +112,8 @@ def start_run(body: RunIn) -> Any:
         con.close()
         return JSONResponse(status_code=409, content={"error": "trace_already_exists", "trace_id": body.trace_id})
     con.execute(
-        "INSERT INTO run (trace_id,agent,version,package_digest,status,created_at) VALUES (?,?,?,?,?,?)",
-        (body.trace_id, body.agent, body.version, body.package_digest, "sirada", time.time()),
+        "INSERT INTO run (trace_id,agent,version,package_digest,status,created_at,session_id) VALUES (?,?,?,?,?,?,?)",
+        (body.trace_id, body.agent, body.version, body.package_digest, "sirada", time.time(), body.session_id),
     )
     con.commit()
     con.close()
@@ -142,6 +149,7 @@ def start_run(body: RunIn) -> Any:
             "max_steps": body.max_steps,
             "model": body.model,
             "chain": body.chain or [body.agent],
+            "session_id": body.session_id,
         },
         daemon=True,
     )
@@ -187,6 +195,78 @@ def resume(trace_id: str, body: ResumeIn) -> Any:
     )
     thread.start()
     return {"trace_id": trace_id, "status": "calisiyor"}
+
+
+class MemoryIn(BaseModel):
+    agent: str = "default"
+    key: str = Field(min_length=1)
+    value: str
+
+
+@app.get("/v1/sessions/{session_id}")
+def get_session(session_id: str) -> dict[str, Any]:
+    con = connect()
+    try:
+        return {
+            "session_id": session_id,
+            "agents": memory.list_sessions(con, session_id),
+            "memory": memory.list_memory(con, session_id),
+        }
+    finally:
+        con.close()
+
+
+@app.get("/v1/sessions/{session_id}/messages")
+def get_session_messages(session_id: str, agent: str) -> Any:
+    con = connect()
+    try:
+        messages = memory.get_session_messages(con, session_id, agent)
+        if messages is None:
+            return JSONResponse(status_code=404, content={"error": "session_not_found", "session_id": session_id, "agent": agent})
+        return {"session_id": session_id, "agent": agent, "messages": messages}
+    finally:
+        con.close()
+
+
+@app.delete("/v1/sessions/{session_id}")
+def delete_session(session_id: str) -> dict[str, Any]:
+    con = connect()
+    try:
+        deleted = memory.delete_session(con, session_id)
+        return {"session_id": session_id, **deleted}
+    finally:
+        con.close()
+
+
+@app.get("/v1/sessions/{session_id}/memory")
+def get_memory(session_id: str, agent: str | None = None) -> dict[str, Any]:
+    con = connect()
+    try:
+        return {"session_id": session_id, "memory": memory.list_memory(con, session_id, agent)}
+    finally:
+        con.close()
+
+
+@app.put("/v1/sessions/{session_id}/memory")
+def put_memory(session_id: str, body: MemoryIn) -> dict[str, Any]:
+    con = connect()
+    try:
+        memory.set_memory(con, session_id, body.agent, body.key, body.value)
+        return {"session_id": session_id, "agent": body.agent, "key": body.key, "value": body.value}
+    finally:
+        con.close()
+
+
+@app.delete("/v1/sessions/{session_id}/memory/{key}")
+def delete_memory(session_id: str, key: str, agent: str) -> Any:
+    con = connect()
+    try:
+        count = memory.delete_memory(con, session_id, agent, key)
+        if not count:
+            return JSONResponse(status_code=404, content={"error": "memory_not_found", "key": key})
+        return {"session_id": session_id, "agent": agent, "key": key, "deleted": count}
+    finally:
+        con.close()
 
 
 @app.post("/v1/runs/{trace_id}/cancel")

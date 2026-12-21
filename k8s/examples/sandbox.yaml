@@ -9,4 +9,7 @@ spec:
   image: aplat-runtime:local
   gatewayImage: aplat-gateway:local
   modelMode: stub
+  persistence:
+    enabled: true
+    size: 1Gi
   ttlSeconds: 900

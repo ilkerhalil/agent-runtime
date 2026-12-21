@@ -25,7 +25,9 @@ def test_build_pod_is_hardened_and_sidecar_only():
     assert meta["labels"]["team"] == "claims" and meta["labels"]["aplat.local/sandbox"] == "demo"
     assert spec["automountServiceAccountToken"] is False
     assert spec["securityContext"]["runAsNonRoot"] is True
-    assert spec["volumes"][0]["emptyDir"] == {"medium": "Memory", "sizeLimit": "64Mi"}
+    assert spec["volumes"][0] == {"name": "data", "persistentVolumeClaim": {"claimName": "demo-data"}}
+    container_drop = [c for c in spec["containers"]]
+    assert len(container_drop) == 2
     containers = {c["name"]: c for c in spec["containers"]}
     assert set(containers) == {"runtime", "gateway"}
     for container in containers.values():
@@ -41,6 +43,13 @@ def test_build_pod_is_hardened_and_sidecar_only():
     assert containers["gateway"]["image"] == "custom-gateway:2"
     # no ServiceAccount token and no hostPath/hostNetwork escape hatches
     assert "hostNetwork" not in spec and "hostPath" not in str(spec["volumes"])
+    # explicit ephemeral mode falls back to memory emptyDir; PVC is owner-referenced
+    ephemeral = ko.build_pod(_cr(persistence={"enabled": False}))
+    assert ephemeral["spec"]["volumes"][0]["emptyDir"] == {"medium": "Memory", "sizeLimit": "64Mi"}
+    claim = ko.build_pvc(_cr(persistence={"enabled": True, "size": "2Gi", "storageClassName": "fast"}))
+    assert claim["metadata"]["name"] == "demo-data" and claim["metadata"]["ownerReferences"][0]["uid"] == "uid-1"
+    assert claim["spec"]["resources"]["requests"]["storage"] == "2Gi"
+    assert claim["spec"]["storageClassName"] == "fast"
 
 
 def test_network_policy_denies_egress_and_status_mapping():
@@ -84,6 +93,15 @@ class _PodObj:
 class _FakeCore:
     def __init__(self):
         self.pods = {}
+        self.pvcs = {}
+
+    def read_namespaced_persistent_volume_claim(self, name, namespace):
+        if (namespace, name) not in self.pvcs:
+            raise _ApiError(404)
+        return SimpleNamespace(metadata=SimpleNamespace(name=name))
+
+    def create_namespaced_persistent_volume_claim(self, namespace, body):
+        self.pvcs[(namespace, body["metadata"]["name"])] = body
 
     def read_namespaced_pod(self, name, namespace):
         if (namespace, name) not in self.pods:
@@ -132,6 +150,7 @@ def test_reconcile_creates_pod_policy_and_status_then_gc_owner():
     assert phase == "Ready"
     assert ("aplat-sandbox", "demo-sandbox") in core.pods
     assert ("aplat-sandbox", "demo-egress") in network.policies
+    assert ("aplat-sandbox", "demo-data") in core.pvcs
     assert custom.statuses[-1]["phase"] == "Ready" and custom.statuses[-1]["podIP"] == "10.0.0.7"
     assert custom.statuses[-1]["observedGeneration"] == 1
     # no duplicate status patch when nothing changed

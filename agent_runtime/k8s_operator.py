@@ -40,6 +40,47 @@ def _sandbox_key(name: str) -> str:
     return name[:63].rstrip("-") or "sandbox"
 
 
+def _persistence(cr: dict[str, Any]) -> dict[str, Any]:
+    raw = (cr.get("spec") or {}).get("persistence")
+    if not isinstance(raw, dict):
+        raw = {}
+    return {
+        "enabled": bool(raw.get("enabled", True)),
+        "size": str(raw.get("size") or "1Gi"),
+        "storageClassName": str(raw.get("storageClassName") or ""),
+    }
+
+
+def pvc_name(name: str) -> str:
+    prefix = name[:56].rstrip("-") or "sandbox"
+    return f"{prefix}-data"
+
+
+def build_pvc(cr: dict[str, Any]) -> dict[str, Any]:
+    """Render the session/memory PersistentVolumeClaim for an AgentSandbox CR."""
+    meta = cr.get("metadata") or {}
+    name = meta.get("name") or "sandbox"
+    namespace = meta.get("namespace") or "aplat-sandbox"
+    persist = _persistence(cr)
+    spec: dict[str, Any] = {
+        "accessModes": ["ReadWriteOnce"],
+        "resources": {"requests": {"storage": persist["size"]}},
+    }
+    if persist["storageClassName"]:
+        spec["storageClassName"] = persist["storageClassName"]
+    return {
+        "apiVersion": "v1",
+        "kind": "PersistentVolumeClaim",
+        "metadata": {
+            "name": pvc_name(name),
+            "namespace": namespace,
+            "labels": {"aplat.local/sandbox": _sandbox_key(name), "app.kubernetes.io/managed-by": "aplat-operator"},
+            "ownerReferences": _owner_ref(cr),
+        },
+        "spec": spec,
+    }
+
+
 def pod_name(name: str) -> str:
     prefix = name[:54].rstrip("-") or "sandbox"
     return f"{prefix}-sandbox"
@@ -115,6 +156,10 @@ def build_pod(cr: dict[str, Any]) -> dict[str, Any]:
     annotations = {}
     if meta.get("generation") is not None:
         annotations["aplat.local/generation"] = str(meta["generation"])
+    if _persistence(cr)["enabled"]:
+        data_volume = {"name": "data", "persistentVolumeClaim": {"claimName": pvc_name(name)}}
+    else:
+        data_volume = {"name": "data", "emptyDir": {"medium": "Memory", "sizeLimit": "64Mi"}}
     labels = sandbox_labels(name)
     for key, value in (spec.get("labels") or {}).items():
         labels[str(key)] = str(value)
@@ -171,10 +216,7 @@ def build_pod(cr: dict[str, Any]) -> dict[str, Any]:
                     "volumeMounts": [{"name": "data", "mountPath": "/data"}],
                 },
             ],
-            "volumes": [{
-                "name": "data",
-                "emptyDir": {"medium": "Memory", "sizeLimit": "64Mi"},
-            }],
+            "volumes": [data_volume],
         },
     }
 
@@ -251,6 +293,17 @@ def _ttl_expired(cr: dict[str, Any], now: float | None = None) -> bool:
     return now - started.timestamp() >= ttl
 
 
+def _ensure_pvc(core: Any, claim: dict[str, Any], api_exception: Any) -> None:
+    meta = claim["metadata"]
+    name, namespace = meta["name"], meta["namespace"]
+    try:
+        core.read_namespaced_persistent_volume_claim(name, namespace)
+    except api_exception as exc:
+        if getattr(exc, "status", None) != 404:
+            raise
+        core.create_namespaced_persistent_volume_claim(namespace, claim)
+
+
 def _ensure_network_policy(network: Any, policy: dict[str, Any], core_v1_exc: Any) -> None:
     meta = policy["metadata"]
     name, namespace = meta["name"], meta["namespace"]
@@ -283,6 +336,8 @@ def reconcile_one(custom: Any, core: Any, network: Any, cr: dict[str, Any],
         return "Expired"
 
     _ensure_network_policy(network, build_network_policy(cr), api_exception)
+    if _persistence(cr)["enabled"]:
+        _ensure_pvc(core, build_pvc(cr), api_exception)
 
     pod = build_pod(cr)
     pname = pod["metadata"]["name"]

@@ -106,7 +106,7 @@ def test_approval_pauses_and_resume_continues_with_one_time_id(tmp_path, monkeyp
     execute_run(connect, trace, gateway, ops, agent="claim-taksit",
                 manifest={"tools": ["card.taksitlendir"], "risk_level": 2, "model": "stub"},
                 prompt="p", input_text="Bu harcamayı 6 taksite böl", environment="pilot",
-                on_behalf={"type": "employee", "id": "ayse"}, pilot_group=None)
+                on_behalf={"type": "employee", "id": "ayse"}, pilot_group=None, session_id="s-approval")
     con = connect()
     row = con.execute("SELECT * FROM run WHERE trace_id=?", (trace,)).fetchone()
     con.close()
@@ -122,6 +122,15 @@ def test_approval_pauses_and_resume_continues_with_one_time_id(tmp_path, monkeyp
     assert "2.000 TL" in row["result"]
     assert gateway.approval_ids == ["apr_test123"]
     assert not row["state_json"]
+    con = connect()
+    session_row = con.execute("SELECT messages_json FROM session WHERE session_id=? AND agent=?",
+                              ("s-approval", "claim-taksit")).fetchone()
+    con.close()
+    assert session_row is not None
+    assert json.loads(session_row["messages_json"]) == [
+        {"role": "user", "content": "Bu harcamayı 6 taksite böl"},
+        {"role": "assistant", "content": "Taksit planı açıldı: aylık 2.000 TL."},
+    ]
 
 
 def test_cancel_while_model_call_is_in_flight_stops_before_tool(tmp_path, monkeypatch):

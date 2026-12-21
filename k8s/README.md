@@ -5,7 +5,11 @@ It watches `AgentSandbox` custom resources (`platform.aplat.local/v1alpha1`) and
 one into:
 
 - a **single Pod** with two containers — `runtime` (`:8403`) and `gateway` (`:8402`) — sharing
-  loopback and an in-memory `/data` (`emptyDir`, `medium: Memory`, 64Mi);
+  loopback and `/data`. `/data` is a **PersistentVolumeClaim** (`<name>-data`, default `1Gi`) for
+  session/memory persistence across Pod recreation; set `spec.persistence.enabled: false` to use an
+  in-memory `emptyDir` (`64Mi`) instead;
+- a **PersistentVolumeClaim** for `/data` (when persistence is enabled), with the same
+  ownerReferences as the Pod and NetworkPolicy;
 - ownerReferences on both the Pod and the NetworkPolicy, so deleting the CR garbage-collects them;
 - status updates (`phase`: `Pending` / `Starting` / `Ready` / `Failed`, `podName`, `podIP`,
   `observedGeneration`, `message`, `updatedAt`).
@@ -27,7 +31,7 @@ one into:
 
 | File | Purpose |
 |---|---|
-| `crd.yaml` | `AgentSandbox` CRD (`spec.agent`, optional `traceId`, images, `modelMode`, URLs, `ttlSeconds`, labels; `status` subresource) |
+| `crd.yaml` | `AgentSandbox` CRD (`spec.agent`, optional `traceId`, images, `modelMode`, URLs, `ttlSeconds`, `persistence`, labels; `status` subresource) |
 | `rbac.yaml` | namespaces `aplat-operator` / `aplat-sandbox` (restricted), ServiceAccount, ClusterRole + binding |
 | `operator.yaml` | operator Deployment (single replica, non-root, read-only rootfs, cap-drop ALL) |
 | `Dockerfile` | operator image with `agent-runtime[k8s]` (`kubernetes` client) |
@@ -72,7 +76,11 @@ Delete the cluster when finished: `kind delete cluster --name aplat`.
 - Kind's default kindnet enforces the egress NetworkPolicy (verified with both `1.1.1.1` and
   `example.com` failing inside the pod). On other CNIs, check that your CNI enforces
   `NetworkPolicy` Egress.
-- Memory/session persistence for sandbox runs is still out of scope; `/data` is an in-memory
-  `emptyDir` and disappears with the Pod.
+- When persistence is enabled (default) `/data` is a `PersistentVolumeClaim`; the runtime SQLite
+  `session`/`memory` tables survive Pod recreation (generation change). Deleting the CR/TTL expiry
+  garbage-collects the PVC too, so longer-lived memory requires keeping the CR long enough or
+  backing up the PVC. Session history is capped at the last 20 user/assistant text messages and
+  never stores system prompts, tool calls or raw tool payloads. `persistence.enabled: false` uses an
+  in-memory `emptyDir`.
 - Unit tests for the manifest builders/status mapping/reconcile loop use fake Kubernetes clients:
   `agent-runtime/tests/test_k8s_operator.py`; the live drill is `scripts/k8s_demo.py`.

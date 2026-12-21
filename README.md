@@ -1,4 +1,4 @@
-# agent-runtime (stage 1)
+# agent-runtime
 
 Bir çalışma = mesajlar → gateway model → gateway araç → model döngüsü.
 
@@ -7,5 +7,6 @@ Bir çalışma = mesajlar → gateway model → gateway araç → model döngüs
 - Dış çağrılar yalnız `GATEWAY_URL` (varsayılan `:8402`); trace `OPS_URL` (`:8404`) adresine en iyi çaba ile gider, izleme arızası çalışmayı durdurmaz.
 - Durdurma bayrağı her adımda kontrol edilir; onay gereken araç çağrısı `onay_bekliyor` ile duraklar.
 - Kalıcılık: `RUNTIME_DB` (SQLite). Model adaptörü stub (`MODEL_MODE` gateway'de).
-- Sınır: bu yerel sürüm süreç sınırıdır; gerçek ağ/kutu izolasyonu (Kubernetes Agent Sandbox, iç ağ yalnız gateway) sonraki adımdır. Runtime içinde araç uygulayıcısı yoktur.
+- İzleme: span'lar `gen_ai.*` alanlarıyla `OPS_URL`'e gider; `OTEL_EXPORTER_OTLP_ENDPOINT` varsa aynı span'lar OTLP/HTTP JSON olarak da yollanır.
+- Sınır: `run_local.py` süreç sınırıdır; gerçek izolasyon `scripts/sandbox_demo.py` ile Docker `--internal` ağında read-only, non-root, cap-drop ALL konteynerdir (dış çıkış kapalı). Runtime içinde araç uygulayıcısı yoktur.
 - Test: `.venv/bin/pytest agent-runtime/tests -q`.

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import json
+import threading
 
-from agent_runtime.app import connect
+from agent_runtime.app import cancel_run, connect
 from agent_runtime.clients import GatewayError
 from agent_runtime.engine import execute_run, resume_run
 
@@ -121,6 +122,50 @@ def test_approval_pauses_and_resume_continues_with_one_time_id(tmp_path, monkeyp
     assert "2.000 TL" in row["result"]
     assert gateway.approval_ids == ["apr_test123"]
     assert not row["state_json"]
+
+
+def test_cancel_while_model_call_is_in_flight_stops_before_tool(tmp_path, monkeypatch):
+    trace = _prepare(tmp_path, monkeypatch, trace="tkp_midflight")
+    started, release = threading.Event(), threading.Event()
+
+    class SlowGateway:
+        def __init__(self):
+            self.model_calls = 0
+            self.tool_calls = 0
+
+        def complete(self, trace_id, agent, manifest, messages):
+            self.model_calls += 1
+            started.set()
+            assert release.wait(2), "test did not release the slow model call"
+            return {"message": {"role": "assistant", "content": None,
+                                "tool_calls": [{"id": "call_slow", "name": "card.ekstre_getir", "arguments": {}}]},
+                    "usage": {"prompt_tokens": 90, "completion_tokens": 10}, "model": "slow"}
+
+        def call_tool(self, *a, **k):
+            self.tool_calls += 1
+            raise AssertionError("tool must not run after cancel during model call")
+
+    gateway, ops = SlowGateway(), FakeOps()
+    thread = threading.Thread(target=execute_run, args=(
+        connect, trace, gateway, ops), kwargs={
+        "agent": "claim-triage", "manifest": {"tools": ["card.ekstre_getir"], "risk_level": 0, "model": "slow"},
+        "prompt": "p", "input_text": "Kartımın ekstre borcu ne kadar?", "environment": "pilot",
+        "on_behalf": {"type": "employee", "id": "ayse"}, "pilot_group": None,
+    })
+    thread.start()
+    assert started.wait(2), "model call never started"
+    cancelled = cancel_run(trace)
+    assert cancelled["status"] == "iptal_edildi" and cancelled["cancel_requested"] is True
+    release.set()
+    thread.join(timeout=3)
+    assert not thread.is_alive()
+    con = connect()
+    row = con.execute("SELECT * FROM run WHERE trace_id=?", (trace,)).fetchone()
+    con.close()
+    assert row["status"] == "iptal_edildi" and row["steps"] == 1
+    assert gateway.model_calls == 1 and gateway.tool_calls == 0
+    assert ops.status == (trace, "iptal_edildi")
+    assert [s["name"] for s in ops.spans[1]] == ["model.complete", "agent.run"]
 
 
 def test_cancelled_run_never_calls_gateway(tmp_path, monkeypatch):

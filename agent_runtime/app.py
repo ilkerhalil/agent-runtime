@@ -1,0 +1,173 @@
+"""agent-runtime HTTP API: start a run, query status, cancel."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+
+from .clients import GatewayClient, OpsClient
+from .engine import TERMINAL, execute_run
+
+app = FastAPI(title="agent-runtime", version="0.1.0")
+
+
+def _db_path() -> str:
+    return os.environ.get("RUNTIME_DB", str(os.path.join(os.getcwd(), "agent-runtime.db")))
+
+
+def connect() -> sqlite3.Connection:
+    con = sqlite3.connect(_db_path(), timeout=10)
+    con.row_factory = sqlite3.Row
+    con.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS run (
+            trace_id TEXT PRIMARY KEY,
+            agent TEXT NOT NULL,
+            version TEXT NOT NULL,
+            package_digest TEXT NOT NULL,
+            status TEXT NOT NULL,
+            result TEXT,
+            error TEXT,
+            steps INTEGER NOT NULL DEFAULT 0,
+            approval_json TEXT,
+            cancel_requested INTEGER NOT NULL DEFAULT 0,
+            created_at REAL NOT NULL
+        );
+        """
+    )
+    return con
+
+
+def gateway_client() -> GatewayClient:
+    return GatewayClient(os.environ.get("GATEWAY_URL", "http://127.0.0.1:8402"))
+
+
+def ops_client() -> OpsClient:
+    return OpsClient(os.environ.get("OPS_URL", "http://127.0.0.1:8404"))
+
+
+class RunIn(BaseModel):
+    trace_id: str
+    parent_trace_id: str | None = None
+    request_id: str | None = None
+    agent: str
+    version: str
+    package_digest: str
+    manifest: dict[str, Any]
+    prompt: str
+    input: str
+    user: dict[str, Any] = Field(default_factory=dict)
+    environment: str = "pilot"
+    pilot_group: str | None = None
+    chain: list[str] = Field(default_factory=list)
+    max_steps: int = 4
+    model: str | None = None
+
+
+def _row_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "trace_id": row["trace_id"],
+        "agent": row["agent"],
+        "version": row["version"],
+        "package_digest": row["package_digest"],
+        "status": row["status"],
+        "result": row["result"],
+        "error": row["error"],
+        "steps": row["steps"],
+        "approval": json.loads(row["approval_json"]) if row["approval_json"] else None,
+        "cancel_requested": bool(row["cancel_requested"]),
+    }
+
+
+@app.get("/healthz")
+def healthz() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.post("/v1/runs", status_code=202)
+def start_run(body: RunIn) -> Any:
+    con = connect()
+    existing = con.execute("SELECT 1 FROM run WHERE trace_id=?", (body.trace_id,)).fetchone()
+    if existing:
+        con.close()
+        return JSONResponse(status_code=409, content={"error": "trace_already_exists", "trace_id": body.trace_id})
+    con.execute(
+        "INSERT INTO run (trace_id,agent,version,package_digest,status,created_at) VALUES (?,?,?,?,?,?)",
+        (body.trace_id, body.agent, body.version, body.package_digest, "sirada", time.time()),
+    )
+    con.commit()
+    con.close()
+
+    ops = ops_client()
+    ops.register_run(
+        {
+            "trace_id": body.trace_id,
+            "parent_trace_id": body.parent_trace_id,
+            "request_id": body.request_id,
+            "agent": body.agent,
+            "version": body.version,
+            "package_digest": body.package_digest,
+            "environment": body.environment,
+            "on_behalf": body.user,
+            "chain": body.chain or [body.agent],
+            "tainted": False,
+            "status": "sirada",
+        }
+    )
+    gateway = gateway_client()
+    thread = threading.Thread(
+        target=execute_run,
+        args=(connect, body.trace_id, gateway, ops),
+        kwargs={
+            "agent": body.agent,
+            "manifest": body.manifest,
+            "prompt": body.prompt,
+            "input_text": body.input,
+            "environment": body.environment,
+            "on_behalf": body.user,
+            "pilot_group": body.pilot_group,
+            "max_steps": body.max_steps,
+            "model": body.model,
+        },
+        daemon=True,
+    )
+    thread.start()
+    return {"trace_id": body.trace_id, "status": "calisiyor"}
+
+
+@app.get("/v1/runs/{trace_id}")
+def get_run(trace_id: str) -> Any:
+    con = connect()
+    try:
+        row = con.execute("SELECT * FROM run WHERE trace_id=?", (trace_id,)).fetchone()
+        if row is None:
+            return JSONResponse(status_code=404, content={"error": "run_not_found", "trace_id": trace_id})
+        return _row_dict(row)
+    finally:
+        con.close()
+
+
+@app.post("/v1/runs/{trace_id}/cancel")
+def cancel_run(trace_id: str) -> Any:
+    con = connect()
+    try:
+        row = con.execute("SELECT * FROM run WHERE trace_id=?", (trace_id,)).fetchone()
+        if row is None:
+            return JSONResponse(status_code=404, content={"error": "run_not_found", "trace_id": trace_id})
+        con.execute("UPDATE run SET cancel_requested=1 WHERE trace_id=?", (trace_id,))
+        if row["status"] not in TERMINAL:
+            con.execute("UPDATE run SET status='iptal_edildi' WHERE trace_id=?", (trace_id,))
+        con.commit()
+        row = con.execute("SELECT * FROM run WHERE trace_id=?", (trace_id,)).fetchone()
+        return _row_dict(row)
+    finally:
+        con.close()

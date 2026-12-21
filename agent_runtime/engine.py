@@ -1,0 +1,184 @@
+"""The run loop: messages -> gateway model -> gateway tool -> repeat."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+import uuid
+from typing import Any
+
+from .clients import GatewayClient, GatewayError, OpsClient
+
+TERMINAL = {"tamamlandi", "basarisiz", "durduruldu", "iptal_edildi", "onay_bekliyor"}
+
+
+def _finish(con: sqlite3.Connection, trace_id: str, status: str, result: str | None, error: str | None, steps: int, approval: dict[str, Any] | None = None) -> None:
+    con.execute(
+        "UPDATE run SET status=?, result=?, error=?, steps=?, approval_json=? WHERE trace_id=?",
+        (status, result, error, steps, json.dumps(approval, ensure_ascii=False) if approval else None, trace_id),
+    )
+    con.commit()
+
+
+def execute_run(
+    con_factory: Any,
+    trace_id: str,
+    gateway: GatewayClient,
+    ops: OpsClient,
+    *,
+    agent: str,
+    manifest: dict[str, Any],
+    prompt: str,
+    input_text: str,
+    environment: str,
+    on_behalf: dict[str, Any],
+    pilot_group: str | None,
+    max_steps: int = 4,
+    model: str | None = None,
+) -> None:
+    manifest = {**manifest, "agent": agent}
+    if model:
+        manifest["model"] = model
+    con = con_factory()
+    con.execute("UPDATE run SET status='calisiyor' WHERE trace_id=?", (trace_id,))
+    con.commit()
+    con.close()
+
+    run_span_id = uuid.uuid4().hex[:16]
+    t_run_start = time.time_ns()
+    spans: list[dict[str, Any]] = []
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": prompt},
+        {"role": "user", "content": input_text},
+    ]
+    context: dict[str, Any] = {
+        "environment": environment,
+        "on_behalf": on_behalf,
+        "pilot_group": pilot_group,
+        "batch_records": 0,
+    }
+    status = "calisiyor"
+    result: str | None = None
+    error: str | None = None
+    approval: dict[str, Any] | None = None
+    steps = 0
+
+    for _ in range(max(1, max_steps)):
+        con = con_factory()
+        cancel = con.execute("SELECT cancel_requested FROM run WHERE trace_id=?", (trace_id,)).fetchone()
+        con.close()
+        if cancel and cancel["cancel_requested"]:
+            status = "iptal_edildi"
+            break
+        steps += 1
+        start = time.time_ns()
+        try:
+            reply = gateway.complete(trace_id, agent, manifest, messages)
+        except GatewayError as exc:
+            end = time.time_ns()
+            status = "durduruldu" if exc.status_code == 403 and exc.body.get("rule") == "6" else "basarisiz"
+            error = exc.body.get("message", str(exc))
+            spans.append({
+                "span_id": uuid.uuid4().hex[:16], "parent_span_id": run_span_id,
+                "name": "model.complete", "kind": "model", "start_ns": start, "end_ns": end,
+                "status": "error", "attributes": {"model": manifest.get("model"), "decision": "deny", "rule": exc.body.get("rule")},
+            })
+            break
+        end = time.time_ns()
+        message = reply.get("message") or {}
+        usage = reply.get("usage") or {}
+        spans.append({
+            "span_id": uuid.uuid4().hex[:16], "parent_span_id": run_span_id,
+            "name": "model.complete", "kind": "model", "start_ns": start, "end_ns": end,
+            "status": "ok",
+            "attributes": {
+                "model": reply.get("model", manifest.get("model")),
+                "prompt_tokens": int(usage.get("prompt_tokens", 0) or 0),
+                "completion_tokens": int(usage.get("completion_tokens", 0) or 0),
+            },
+        })
+        tool_calls = message.get("tool_calls") or []
+        assistant_msg: dict[str, Any] = {"role": "assistant", "content": message.get("content")}
+        if tool_calls:
+            assistant_msg["tool_calls"] = [
+                {
+                    "id": c.get("id", "call_" + uuid.uuid4().hex[:8]),
+                    "type": "function",
+                    "function": {"name": c.get("name", ""), "arguments": json.dumps(c.get("arguments", {}), ensure_ascii=False)},
+                }
+                for c in tool_calls
+            ]
+        messages.append(assistant_msg)
+        if not tool_calls:
+            result = message.get("content")
+            status = "tamamlandi"
+            break
+
+        stop_loop = False
+        for call in tool_calls:
+            con = con_factory()
+            cancel = con.execute("SELECT cancel_requested FROM run WHERE trace_id=?", (trace_id,)).fetchone()
+            con.close()
+            if cancel and cancel["cancel_requested"]:
+                status = "iptal_edildi"
+                stop_loop = True
+                break
+            tool_name = call.get("name", "")
+            args = call.get("arguments", {})
+            if not isinstance(args, dict):
+                args = {"value": args}
+            t_start = time.time_ns()
+            try:
+                payload = gateway.call_tool(trace_id, agent, manifest, tool_name, args, context)
+                t_end = time.time_ns()
+                spans.append({
+                    "span_id": uuid.uuid4().hex[:16], "parent_span_id": run_span_id,
+                    "name": f"tool.{tool_name}", "kind": "tool", "start_ns": t_start, "end_ns": t_end,
+                    "status": "ok",
+                    "attributes": {"tool": tool_name, "decision": "allow", "fields": payload.get("fields", [])},
+                })
+                messages.append({
+                    "role": "tool", "tool_call_id": call.get("id", ""), "name": tool_name,
+                    "content": json.dumps(payload, ensure_ascii=False),
+                })
+            except GatewayError as exc:
+                t_end = time.time_ns()
+                decision = exc.body.get("decision", "deny")
+                spans.append({
+                    "span_id": uuid.uuid4().hex[:16], "parent_span_id": run_span_id,
+                    "name": f"tool.{tool_name}", "kind": "tool", "start_ns": t_start, "end_ns": t_end,
+                    "status": "error" if decision == "deny" else "approval_required",
+                    "attributes": {
+                        "tool": tool_name, "decision": decision,
+                        "rule": exc.body.get("rule"), "message": exc.body.get("message"),
+                    },
+                })
+                if decision == "approval_required":
+                    status = "onay_bekliyor"
+                    approval = exc.body
+                    stop_loop = True
+                    break
+                messages.append({
+                    "role": "tool", "tool_call_id": call.get("id", ""), "name": tool_name,
+                    "content": json.dumps({"decision": "deny", "rule": exc.body.get("rule"), "message": exc.body.get("message")}, ensure_ascii=False),
+                })
+        if stop_loop:
+            break
+
+    if status == "calisiyor":
+        status = "basarisiz"
+        error = error or "max_steps_exceeded"
+    con = con_factory()
+    cancel = con.execute("SELECT cancel_requested FROM run WHERE trace_id=?", (trace_id,)).fetchone()
+    if cancel and cancel["cancel_requested"] and status not in {"onay_bekliyor", "iptal_edildi"}:
+        status = "iptal_edildi"
+    spans.append({
+        "span_id": run_span_id, "parent_span_id": None, "name": "agent.run", "kind": "control",
+        "start_ns": t_run_start, "end_ns": time.time_ns(), "status": "ok" if status == "tamamlandi" else "error",
+        "attributes": {"agent": agent, "environment": environment, "steps": steps, "status": status},
+    })
+    _finish(con, trace_id, status, result, error, steps, approval)
+    con.close()
+    ops.emit_spans(trace_id, spans)
+    ops.set_status(trace_id, status)

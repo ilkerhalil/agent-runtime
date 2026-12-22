@@ -1,0 +1,44 @@
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: agent-runtime}
+      - uses: actions/checkout@v4
+        with: {repository: "${{ github.repository_owner }}/platform-ops", path: platform-ops, token: "${{ secrets.SIBLINGS_TOKEN || github.token }}"}
+      - uses: actions/checkout@v4
+        with: {repository: "${{ github.repository_owner }}/agent-catalog", path: agent-catalog, token: "${{ secrets.SIBLINGS_TOKEN || github.token }}"}
+      - uses: actions/checkout@v4
+        with: {repository: "${{ github.repository_owner }}/agent-registry-sdk", path: agent-registry-sdk, token: "${{ secrets.SIBLINGS_TOKEN || github.token }}"}
+      - uses: actions/checkout@v4
+        with: {repository: "${{ github.repository_owner }}/agent-runner", path: agent-runner, token: "${{ secrets.SIBLINGS_TOKEN || github.token }}"}
+      - uses: astral-sh/setup-uv@v5
+        with: {python-version: "3.12"}
+      - name: Lint, types and tests
+        working-directory: agent-runtime
+        run: |
+          uv sync --frozen
+          uv run ruff check .
+          uv run ruff format --check .
+          uv run mypy
+          uv run pytest
+      - name: Images
+        working-directory: agent-runtime
+        run: |
+          for target in box controller; do
+            docker build --target "$target" \
+              --build-context contracts=../platform-ops/contracts \
+              --build-context sdk=../agent-registry-sdk \
+              --build-context runner=../agent-runner \
+              -t "agent-runtime-$target:test" .
+          done
+      - name: Box image and escape tests on k3s
+        working-directory: agent-runtime
+        run: uv run pytest -m "image or k8s"

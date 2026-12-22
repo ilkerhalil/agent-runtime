@@ -1,21 +1,82 @@
 [build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
+requires = ["hatchling"]
+build-backend = "hatchling.build"
 
 [project]
 name = "agent-runtime"
-version = "0.1.0"
-description = "Agent platform stage 1: run loop, per-run state, cancel and trace spans"
-requires-python = ">=3.11"
-dependencies = ["fastapi>=0.110", "uvicorn>=0.27", "pydantic>=2.6", "httpx>=0.27"]
+version = "0.2.0"
+description = "The box an agent runs in and the service that opens and closes boxes"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["httpx>=0.27", "pyyaml>=6", "platform-contracts"]
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
-k8s = ["kubernetes>=29"]
+box = [
+    "docket-runner>=0.2",
+    "docket-sdk>=0.3",
+    "jsonschema>=4.21",
+    "langchain>=1.0",
+    "langchain-openai>=1.0",
+    "langgraph>=1.0",
+    "opentelemetry-sdk>=1.29",
+    "opentelemetry-exporter-otlp-proto-http>=1.29",
+]
+controller = [
+    "fastapi>=0.115",
+    "kubernetes>=31",
+    "pydantic-settings>=2.6",
+    "uvicorn>=0.32",
+]
 
-[tool.setuptools.packages.find]
-include = ["agent_runtime*"]
+[dependency-groups]
+dev = [
+    "agent-runtime[box,controller]",
+    "mcp>=1.24,<2",
+    "mypy>=1.13",
+    "pytest>=8.3",
+    "ruff>=0.7",
+    "types-jsonschema",
+    "types-pyyaml",
+]
+
+[tool.uv.sources]
+agent-runtime = { workspace = true }
+platform-contracts = { path = "../platform-ops/contracts" }
+docket-runner = { path = "../agent-runner", editable = true }
+docket-sdk = { path = "../agent-registry-sdk", editable = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["agent_box", "runtime_controller"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["."]
+pythonpath = [".", "tests"]
+addopts = "-q -m 'not k8s and not image'"
+markers = [
+    "k8s: needs a k3s container (docker, --privileged)",
+    "image: needs the built box image",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Header"]
+
+[tool.mypy]
+strict = true
+packages = ["agent_box", "runtime_controller"]
+
+[[tool.mypy.overrides]]
+module = ["docket.*", "docket_runner.*"]
+ignore_missing_imports = true
+follow_untyped_imports = true
+
+[[tool.mypy.overrides]]
+module = "kubernetes.*"
+ignore_missing_imports = true
+follow_imports = "skip"

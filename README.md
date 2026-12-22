@@ -1,15 +1,74 @@
 # agent-runtime
 
-Bir çalışma = mesajlar → gateway model → gateway araç → model döngüsü.
+The box an agent runs in, and the service that opens and closes boxes. One repository, two
+images. The contract is `../platform-ops/CONTRACTS.md`.
 
-- `POST /v1/runs`, `GET /v1/runs/{trace_id}`, `POST /v1/runs/{trace_id}/cancel`.
-- Onay: araç izin gerektirirse çalışma `onay_bekliyor` olur; durum `run.state_json`'a kaydedilir, beklemede model/araç çağrılmaz. `POST /v1/runs/{trace_id}/resume` `{approval_id}` bekleyen çağrıyı tek kullanımlık onayla sürdürür.
-- Dış çağrılar yalnız `GATEWAY_URL` (varsayılan `:8402`); trace `OPS_URL` (`:8404`) adresine en iyi çaba ile gider, izleme arızası çalışmayı durdurmaz.
-- Durdurma bayrağı her adımda kontrol edilir; onay gereken araç çağrısı `onay_bekliyor` ile duraklar. Model çağrısı sürerken gelen iptal, çağrı dönüp sonuç işlenmeden önce durdurur; araç çağrılmaz (mid-flight test).
-- Kalıcılık: `RUNTIME_DB` (SQLite). Model adaptörü stub (`MODEL_MODE` gateway'de).
-- İzleme: span'lar `gen_ai.*` alanlarıyla `OPS_URL`'e gider; `OTEL_EXPORTER_OTLP_ENDPOINT` varsa aynı span'lar OTLP/HTTP JSON olarak da yollanır.
-- Bellek/oturum: `session` tablosu `(session_id, agent)` başına yalnız kullanıcı/asistan son metin turlarını saklar (sistem prompt'u, araç çağrıları ve ham araç payload'ları yazılmaz; son 20 mesaj). `POST /v1/runs` içindeki `session_id` ile önceki turlar modele eklenir; `memory` tablosundaki anahtar-değer bilgiler sistem prompt'una `## Session memory` olarak enjekte edilir. API: `GET/DELETE /v1/sessions/{id}`, `GET /v1/sessions/{id}/messages?agent=`, `GET/PUT /v1/sessions/{id}/memory`, `DELETE /v1/sessions/{id}/memory/{key}?agent=`. Onay duraklamasında `session_id` run state'inde taşınır, resume sonunda kaydedilir.
-- Sınır: `run_local.py` süreç sınırıdır; gerçek izolasyon `scripts/sandbox_demo.py` ile Docker `--internal` ağında read-only, non-root, cap-drop ALL konteynerdir (dış çıkış kapalı). Runtime içinde araç uygulayıcısı yoktur.
-- Kubernetes operatörü: `agent_runtime.k8s_operator` (`k8s/crd.yaml`, `k8s/rbac.yaml`, `k8s/operator.yaml`) `AgentSandbox` CR'ını read-only rootfs, non-root, cap-drop ALL, token'sız Pod (runtime+gateway sidecar) ve deny-all-egress `NetworkPolicy`'ye çevirir; ownerReferences ile CR silinince GC; `ttlSeconds`; generation değişince Pod yeniden yaratılır. Oturum/bellek kalıcılığı için `/data` varsayılan olarak `persistence` PVC'sine bağlanır (`size`, `storageClassName`); `persistence.enabled: false` bellek `emptyDir`'e döner. `scripts/k8s_demo.py` kind üzerinde Pod yeniden yaratıldıktan sonra oturumun korunduğunu doğrular. Ayrıntı: `k8s/README.md`.
-- Paketleme: `kubernetes` istemcisi yalnız operatör içindir (`pip install -e '.[k8s]'` veya `k8s/Dockerfile`); runtime servisi bu bağımlılık olmadan çalışır.
-- Test: `.venv/bin/pytest agent-runtime/tests -q` (9 test: run loop/onay/cancel, oturum-bellek, K8s operatör).
+| Package | Image target | What it does |
+|---|---|---|
+| `agent_box` | `box` | One run: package, signed manifest, `AgentRunner` + LangGraph, events, result |
+| `runtime_controller` | `controller` | `POST/GET/DELETE /v1/boxes` on port 8403, per-run LiteLLM key, cleanup |
+
+## The box
+
+1. Downloads `GATEWAY_URL/PACKAGE_REF`, checks the digest and every archive entry.
+2. Resolves the signed manifest of exactly `AGENT_VERSION` through `/registry`; its
+   `package_digest` must be the same.
+3. `type: md` runs a ready tool-calling loop (prompt, skills, manifest tools). `type: code`
+   runs `build_graph(ctx)`; `ctx.model` and `ctx.tools` are the only model and tools.
+4. Sends step events and a heartbeat, then the result: `completed`, `frozen`, `cancelled`
+   (SIGTERM) or `failed` with a code and no content.
+
+The checks (freeze, grant, budget, stall, steps, trace) sit inside `ctx.model` and the tools
+(`agent_box/guard.py`), so md and code agents get the same ones without LangChain middleware.
+The smaller of manifest and environment wins for time, steps and budget. Streaming is off.
+
+A `step_finished` event of a tool call has `status` `ok`, `denied` (403), `frozen` (423),
+`unavailable` (503) or `error`; a refusal carries the gateway's code and rule in `summary`.
+
+Beyond the contract the box reads `MODEL_PRICES` (`{"model": [input, output]}`, USD per million
+tokens), and expects `REGISTRY_PUBLIC_KEY` to be a JWKS of Ed25519 keys.
+
+## The controller
+
+One run is one Job `box-<run id>` and a Secret it owns; these are the only state. The Job is
+created suspended, gets `RUN_TOKEN` and `LLM_KEY` in the Secret and is then resumed, so a
+repeated or concurrent `POST` finishes the same box. A finalizer keeps the Job until its
+LiteLLM key is deleted, also after a restart or a TTL expiry. The key value is derived from the
+master key and the run id.
+
+Settings are `CONTROLLER_*` variables, see `runtime_controller/config.py`; manifests are in
+`deploy/`. Run one replica.
+
+## Escape test
+
+Run after every installation, from the box's own pod spec:
+
+```
+python tests/escape/run.py --image <box image> \
+  --allow '{"gateway": "<ip>:8410"}' --deny '{"kubernetes-api": "<ip>:443"}' \
+  --env '{"PROBE_SERVICES": "1", "GATEWAY_URL": "...", "LLM_BASE_URL": "...",
+          "LLM_KEY": "...", "RUN_TOKEN": "..."}'
+```
+
+Known open:
+
+- **DNS:** the cluster DNS resolves outside names, so data can leave in DNS queries.
+  NetworkPolicy cannot filter names; the cluster DNS must stop forwarding for `agent-runs`.
+- **Start of a pod:** on k3s 1.30 a new pod reached a blocked internet address for up to 0.8 s
+  before its NetworkPolicy was enforced (8 of 8 pods). Agent code starts later than that in
+  practice, but nothing guarantees it; check the target cluster's network plugin. The probe
+  waits 5 seconds and so does not see this.
+
+## Development
+
+The sibling repositories must be checked out next to this one.
+
+```
+uv sync
+uv run ruff check . && uv run mypy && uv run pytest
+docker build --target box --build-context contracts=../platform-ops/contracts \
+  --build-context sdk=../agent-registry-sdk --build-context runner=../agent-runner \
+  -t agent-runtime-box:test .        # and --target controller
+uv run pytest -m image               # the box container, needs the box image
+uv run pytest -m k8s                 # starts and removes a k3s container (agent-runtime-k3s)
+```

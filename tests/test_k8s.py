@@ -33,6 +33,7 @@ IMAGE = "agent-runtime-box:test"
 NS = "agent-runs"
 ROOT = Path(__file__).resolve().parents[1]
 HOST = "fakes.internal"
+KEY = f"{RUN_ID}.1"  # key alias of the first attempt
 AUTH = {"Authorization": "Bearer service-token"}
 
 
@@ -202,17 +203,17 @@ def test_the_box_runs_in_its_pod_and_its_key_is_deleted(controller, admin, fakes
     response = controller.http.post("/v1/boxes", json=request_for(fakes, agent))
 
     assert response.status_code == 201, response.text
-    assert fakes.keys[RUN_ID]["models"] == ["kurum-ici-llm@2026-09"]
-    assert fakes.keys[RUN_ID]["max_budget"] == 0.05  # the manifest's is smaller than 1.0
-    assert fakes.keys[RUN_ID]["duration"] == "90s"
-    assert fakes.keys[RUN_ID]["team_id"] == "claims-team"
-    who = fakes.keys[RUN_ID]["metadata"]
+    assert fakes.keys[KEY]["models"] == ["kurum-ici-llm@2026-09"]
+    assert fakes.keys[KEY]["max_budget"] == 0.05  # the manifest's is smaller than 1.0
+    assert fakes.keys[KEY]["duration"] == "90s"
+    assert fakes.keys[KEY]["team_id"] == "claims-team"
+    who = fakes.keys[KEY]["metadata"]
     assert (who["tenant"], who["agent"]) == ("kartlar", "statement-summary")
     wait_for(lambda: phase(controller) == "succeeded", 90)
     pod = pods(admin)[0].metadata.name
     assert fakes.results[0]["status"] == "completed", kubectl("logs", "-n", NS, pod)
     controller.boxes.reconcile()
-    assert RUN_ID not in fakes.keys
+    assert KEY not in fakes.keys
     assert not jobs(admin)[0].metadata.finalizers
 
 
@@ -225,6 +226,8 @@ def test_the_job_is_locked_down_and_holds_no_secret(controller, admin, fakes, ag
     box = pod.containers[0]
     assert (job.spec.backoff_limit, job.spec.active_deadline_seconds) == (0, 90)
     assert job.spec.ttl_seconds_after_finished == 600
+    env = {e.name: e.value for e in box.env}
+    assert (env["PIP_NO_INDEX"], env["UV_OFFLINE"]) == ("1", "1")  # no index is configured
     assert pod.automount_service_account_token is False
     assert pod.security_context.run_as_non_root and pod.security_context.run_as_user == 10001
     assert box.security_context.read_only_root_filesystem
@@ -232,7 +235,7 @@ def test_the_job_is_locked_down_and_holds_no_secret(controller, admin, fakes, ag
     assert box.security_context.capabilities.drop == ["ALL"]
     assert box.resources.limits["cpu"] == "1" and box.resources.limits["memory"] == "768Mi"
     text = json.dumps(client.ApiClient().sanitize_for_serialization(job))
-    key = controller.boxes.keys.key_for(RUN_ID)
+    key = controller.boxes.keys.key_for(RUN_ID, 1)
     assert body["run_token"] not in text and key not in text
     secret = client.CoreV1Api(admin).read_namespaced_secret(job.metadata.name, NS)
     assert set(secret.data) == {"RUN_TOKEN", "LLM_KEY"}
@@ -250,7 +253,7 @@ def test_the_same_run_id_gives_one_box_also_concurrently(controller, admin, fake
     assert sorted(r.status_code for r in [*responses, again]) == [200] * 8 + [201], [
         r.text for r in responses
     ]
-    assert len(jobs(admin)) == 1 and list(fakes.keys) == [RUN_ID]
+    assert len(jobs(admin)) == 1 and list(fakes.keys) == [KEY]
     wait_for(lambda: phase(controller) == "running", 60)
     assert len(pods(admin)) == 1
 
@@ -265,10 +268,10 @@ def test_a_restart_keeps_the_box_and_delete_kills_it(
     restarted = Controller(as_controller, fakes)
     restarted.boxes.reconcile()
     assert phase(restarted) == "running"
-    assert RUN_ID in fakes.keys
+    assert KEY in fakes.keys
     assert restarted.http.delete(f"/v1/boxes/{RUN_ID}").status_code == 204
 
-    assert RUN_ID not in fakes.keys
+    assert KEY not in fakes.keys
     wait_for(lambda: not pods(admin) and not jobs(admin), 60)
     assert restarted.http.get(f"/v1/boxes/{RUN_ID}").status_code == 404
     assert restarted.http.delete(f"/v1/boxes/{RUN_ID}").status_code == 404
@@ -285,11 +288,13 @@ def test_a_box_over_its_deadline_is_closed_and_its_key_deleted(
     short = Controller(as_controller, fakes, deadline_grace_seconds=-50)
     short.http.post("/v1/boxes", json=body)
 
-    wait_for(lambda: phase(short) == "failed", 60)
+    seen: list[str] = []
+    wait_for(lambda: seen.append(phase(short)) or seen[-1] == "failed", 60)
+    print("PHASES", sorted(set(seen), key=seen.index), len(seen))
     assert short.http.get(f"/v1/boxes/{RUN_ID}").json()["reason"] == "DeadlineExceeded"
     short.boxes.reconcile()
 
-    assert RUN_ID not in fakes.keys
+    assert KEY not in fakes.keys
     wait_for(lambda: not pods(admin), 60)
 
 
@@ -300,11 +305,11 @@ def test_ttl_cannot_remove_a_job_before_its_key_is_deleted(
     quick.http.post("/v1/boxes", json=request_for(fakes, agent))
     # No reconcile, as if the controller were down while the box finished and its TTL passed.
     wait_for(lambda: jobs(admin) and jobs(admin)[0].metadata.deletion_timestamp, 90)
-    assert RUN_ID in fakes.keys
+    assert KEY in fakes.keys
 
     Controller(as_controller, fakes).boxes.reconcile()
 
-    assert RUN_ID not in fakes.keys
+    assert KEY not in fakes.keys
     wait_for(lambda: not jobs(admin), 30)
 
 
@@ -341,7 +346,43 @@ def test_a_half_made_box_is_finished_or_removed(
         controller.boxes.open(other)
     Controller(as_controller, fakes, unstarted_seconds=0).boxes.reconcile()
     wait_for(lambda: len(jobs(admin)) == 1, 30)
-    assert other["run_id"] not in fakes.keys
+    assert f"{other['run_id']}.1" not in fakes.keys
+
+
+def test_each_attempt_has_its_own_box_and_key_and_delete_closes_all(
+    controller, admin, fakes, agent
+) -> None:
+    first = request_for(fakes, agent)
+    assert controller.http.post("/v1/boxes", json=first).status_code == 201
+    wait_for(lambda: phase(controller) == "succeeded", 90)  # as a box that suspended
+    fakes.model_delay = 60
+    second = first | {"attempt": 2}
+    second["limits"] = {"max_seconds": 40, "max_steps": 10, "budget_usd": 0.02}
+
+    assert controller.http.post("/v1/boxes", json=second).status_code == 201
+    assert controller.http.post("/v1/boxes", json=second).status_code == 200
+    controller.boxes.reconcile()
+
+    wait_for(lambda: phase(controller) == "running", 60)
+    assert len(jobs(admin)) == 2 and list(fakes.keys) == [f"{RUN_ID}.2"]
+    key = fakes.keys[f"{RUN_ID}.2"]
+    assert (key["max_budget"], key["duration"]) == (0.02, "70s")
+    secrets = client.CoreV1Api(admin).list_namespaced_secret(NS).items
+    assert len({s.data["LLM_KEY"] for s in secrets}) == 2
+
+    # Attempt 3 while attempt 2 still runs: the old box goes first, never two alive.
+    third = first | {"attempt": 3}
+    response = controller.http.post("/v1/boxes", json=third)
+    assert response.status_code == 503, response.text
+    assert f"{RUN_ID}.3" not in fakes.keys
+    wait_for(lambda: controller.http.post("/v1/boxes", json=third).status_code == 201, 90)
+    assert len([p for p in pods(admin) if p.status.phase == "Running"]) <= 1
+    assert controller.http.post("/v1/boxes", json=second).status_code == 409
+
+    assert controller.http.delete(f"/v1/boxes/{RUN_ID}").status_code == 204
+    assert not fakes.keys
+    wait_for(lambda: not pods(admin) and not jobs(admin), 60)
+    assert controller.http.delete(f"/v1/boxes/{RUN_ID}").status_code == 404
 
 
 def _die(*args: Any) -> None:

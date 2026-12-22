@@ -22,6 +22,8 @@ class Settings(BaseSettings):
     registry_public_key: str  # JWKS of docket's Ed25519 keys
     otel_exporter_otlp_endpoint: str
     model_prices: dict[str, tuple[float, float]]  # USD per million input and output tokens
+    # The only Python package index of a box; without it pip and uv install nothing.
+    package_index_url: str | None = None
 
     cpu_request: str = "100m"
     cpu_limit: str = "1"

@@ -1,4 +1,5 @@
-"""A box is one Kubernetes Job and the Secret it owns. These objects are the only state.
+"""A box is one Kubernetes Job per run and attempt and the Secret it owns. These objects are
+the only state.
 
 The Job is created suspended, gets its Secret and is then resumed. A finalizer keeps it until
 its LLM key is deleted, also when the TTL controller or a person removes it.
@@ -14,19 +15,21 @@ from .provider import BoxSpec, BoxState, Phase
 
 APP = "agent-box"
 RUN_ID_LABEL = "platform.local/run-id"
+ATTEMPT_LABEL = "platform.local/attempt"
 FINALIZER = "platform.local/llm-key"
 UID = 10001
 
 
-def name_of(run_id: str) -> str:
-    return "box-" + run_id.removeprefix("run_")
+def name_of(run_id: str, attempt: int) -> str:
+    return f"box-{run_id.removeprefix('run_')}-{attempt}"
 
 
 def job_manifest(settings: Settings, spec: BoxSpec) -> dict[str, Any]:
-    name = name_of(spec.run_id)
+    name = name_of(spec.run_id, spec.attempt)
     labels = {
         "app": APP,
         RUN_ID_LABEL: spec.run_id,
+        ATTEMPT_LABEL: str(spec.attempt),
         "platform.local/tenant": spec.tenant,
         "platform.local/agent": spec.agent,
     }
@@ -101,6 +104,7 @@ def _state(job: Any) -> BoxState:
         phase = "running"
     return BoxState(
         run_id=job.metadata.labels[RUN_ID_LABEL],
+        attempt=int(job.metadata.labels[ATTEMPT_LABEL]),
         phase=phase,
         reason=reason,
         created_at=job.metadata.creation_timestamp,
@@ -116,16 +120,16 @@ class KubernetesJobs:
         self.batch = client.BatchV1Api(api)
         self.core = client.CoreV1Api(api)
 
-    def _read(self, run_id: str) -> Any:
+    def _read(self, run_id: str, attempt: int) -> Any:
         try:
-            return self.batch.read_namespaced_job(name_of(run_id), self.settings.namespace)
+            return self.batch.read_namespaced_job(name_of(run_id, attempt), self.settings.namespace)
         except ApiException as exc:
             if exc.status == 404:
                 return None
             raise
 
-    def _patch(self, run_id: str, body: dict[str, Any]) -> None:
-        self.batch.patch_namespaced_job(name_of(run_id), self.settings.namespace, body)
+    def _patch(self, run_id: str, attempt: int, body: dict[str, Any]) -> None:
+        self.batch.patch_namespaced_job(name_of(run_id, attempt), self.settings.namespace, body)
 
     def create(self, spec: BoxSpec) -> bool:
         try:
@@ -138,8 +142,8 @@ class KubernetesJobs:
             raise
         return True
 
-    def start(self, run_id: str, secrets: dict[str, str]) -> None:
-        job = self._read(run_id)
+    def start(self, run_id: str, attempt: int, secrets: dict[str, str]) -> None:
+        job = self._read(run_id, attempt)
         if job is None:
             raise LookupError(f"the box of {run_id} was deleted")
         owner = {
@@ -164,33 +168,40 @@ class KubernetesJobs:
         except ApiException as exc:
             if exc.status != 409:  # a concurrent request made it
                 raise
-        self._patch(run_id, {"spec": {"suspend": False}})
+        self._patch(run_id, attempt, {"spec": {"suspend": False}})
 
-    def get(self, run_id: str) -> BoxState | None:
-        job = self._read(run_id)
+    def get(self, run_id: str, attempt: int) -> BoxState | None:
+        job = self._read(run_id, attempt)
         return None if job is None else _state(job)
 
-    def list(self) -> list[BoxState]:
-        jobs = self.batch.list_namespaced_job(self.settings.namespace, label_selector=f"app={APP}")
+    def _select(self, selector: str) -> list[BoxState]:
+        jobs = self.batch.list_namespaced_job(self.settings.namespace, label_selector=selector)
         return [_state(job) for job in jobs.items]
 
-    def release(self, run_id: str) -> None:
+    def of_run(self, run_id: str) -> list[BoxState]:
+        return sorted(self._select(f"{RUN_ID_LABEL}={run_id}"), key=lambda box: box.attempt)
+
+    def list(self) -> list[BoxState]:
+        return self._select(f"app={APP}")
+
+    def release(self, run_id: str, attempt: int) -> None:
         try:
-            self._patch(run_id, {"metadata": {"finalizers": None}})
+            self._patch(run_id, attempt, {"metadata": {"finalizers": None}})
         except ApiException as exc:
             if exc.status != 404:
                 raise
 
-    def delete(self, run_id: str) -> None:
-        state = self.get(run_id)
+    def delete(self, run_id: str, attempt: int) -> None:
+        state = self.get(run_id, attempt)
         if state is None:
             return
         try:
             # Suspending kills the pod now, even while the finalizer still holds the Job.
             if not state.ended:
-                self._patch(run_id, {"spec": {"suspend": True}})
+                self._patch(run_id, attempt, {"spec": {"suspend": True}})
+            # Foreground: the Job stays until its pod is gone, so the next attempt can wait.
             self.batch.delete_namespaced_job(
-                name_of(run_id), self.settings.namespace, propagation_policy="Background"
+                name_of(run_id, attempt), self.settings.namespace, propagation_policy="Foreground"
             )
         except ApiException as exc:
             if exc.status != 404:

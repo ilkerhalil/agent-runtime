@@ -29,7 +29,7 @@ def run(api: client.ApiClient, namespace: str, image: str, env: dict[str, str]) 
     settings = Settings.model_construct(box_image=image, ttl_seconds_after_finished=600)
     spec = BoxSpec(RUN_ID, "platform", "escape-probe", env, deadline_seconds=120)
     job = job_manifest(settings, spec)
-    name = name_of(RUN_ID)
+    name = name_of(RUN_ID, 1)
     job["metadata"]["finalizers"] = []
     job["spec"]["suspend"] = False
     pod = job["spec"]["template"]["spec"]

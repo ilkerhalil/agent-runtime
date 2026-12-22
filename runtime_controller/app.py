@@ -16,7 +16,7 @@ from platform_contracts import ContractError, validate
 
 from agent_box.package import PackageError
 
-from .boxes import Boxes, UnknownModel
+from .boxes import Boxes, EarlierBoxAlive, StaleAttempt, UnknownModel
 from .litellm import KeyServiceError
 from .provider import BoxState
 
@@ -99,6 +99,11 @@ def create_app(boxes: Boxes) -> FastAPI:
         except PackageError as exc:
             status = 503 if exc.code == "package_unavailable" else 422
             raise ApiError(status, exc.code, str(exc), run_id) from None
+        except StaleAttempt:
+            raise ApiError(409, "stale_attempt", "a later attempt has a box", run_id) from None
+        except EarlierBoxAlive:
+            message = "the box of the attempt before is still closing"
+            raise ApiError(503, "box_unavailable", message, run_id) from None
         except UnknownModel:
             raise ApiError(422, "model_unpriced", "the model has no price", run_id) from None
         except (KeyServiceError, LookupError) as exc:

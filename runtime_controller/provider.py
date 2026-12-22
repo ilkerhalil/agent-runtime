@@ -14,11 +14,13 @@ class BoxSpec:
     agent: str
     env: dict[str, str]  # no secrets
     deadline_seconds: int
+    attempt: int = 1
 
 
 @dataclass(frozen=True)
 class BoxState:
     run_id: str
+    attempt: int
     phase: Phase
     reason: str | None
     created_at: datetime | None
@@ -32,18 +34,23 @@ class BoxState:
 
 
 class SandboxProvider(Protocol):
-    def create(self, spec: BoxSpec) -> bool:
-        """Make the box without starting it. False if the run already has one."""
+    """One box per run and attempt: a paused run continues in a new one."""
 
-    def start(self, run_id: str, secrets: dict[str, str]) -> None:
+    def create(self, spec: BoxSpec) -> bool:
+        """Make the box without starting it. False if that attempt already has one."""
+
+    def start(self, run_id: str, attempt: int, secrets: dict[str, str]) -> None:
         """Hand the box its secrets and let it run. Safe to repeat."""
 
-    def get(self, run_id: str) -> BoxState | None: ...
+    def get(self, run_id: str, attempt: int) -> BoxState | None: ...
+
+    def of_run(self, run_id: str) -> list[BoxState]:
+        """All attempts of the run, the latest last."""
 
     def list(self) -> list[BoxState]: ...
 
-    def release(self, run_id: str) -> None:
+    def release(self, run_id: str, attempt: int) -> None:
         """The key is deleted: the box may be removed."""
 
-    def delete(self, run_id: str) -> None:
-        """Stop the box. It stays visible as `deleting` until released."""
+    def delete(self, run_id: str, attempt: int) -> None:
+        """Stop the box. It stays visible as `deleting` until released and its pod is gone."""

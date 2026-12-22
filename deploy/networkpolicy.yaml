@@ -1,0 +1,37 @@
+# A box accepts no connections and reaches only agentgateway, LiteLLM, the OTel Collector and
+# DNS. The services are expected in the namespace `platform` with these name labels.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agent-box
+  namespace: agent-runs
+spec:
+  podSelector:
+    matchLabels:
+      app: agent-box
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: platform}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: agentgateway}
+      ports: [{protocol: TCP, port: 8410}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: platform}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: litellm}
+      ports: [{protocol: TCP, port: 4000}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: platform}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: otel-collector}
+      ports: [{protocol: TCP, port: 4317}, {protocol: TCP, port: 4318}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]

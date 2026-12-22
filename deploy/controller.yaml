@@ -1,0 +1,54 @@
+# Set the image and the addresses for the cluster. The Secret `runtime-controller` holds
+# CONTROLLER_SERVICE_TOKEN, CONTROLLER_LITELLM_MASTER_KEY and CONTROLLER_REGISTRY_PUBLIC_KEY.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: runtime-controller
+  namespace: agent-runs
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: runtime-controller}
+  template:
+    metadata:
+      labels: {app: runtime-controller}
+    spec:
+      serviceAccountName: runtime-controller
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: controller
+          image: agent-runtime-controller
+          ports: [{containerPort: 8403}]
+          envFrom:
+            - secretRef: {name: runtime-controller}
+          env:
+            - {name: CONTROLLER_BOX_IMAGE, value: agent-runtime-box}
+            - {name: CONTROLLER_LITELLM_URL, value: "http://litellm.platform:4000"}
+            - {name: CONTROLLER_LLM_BASE_URL, value: "http://litellm.platform:4000"}
+            - {name: CONTROLLER_GATEWAY_URL, value: "http://agentgateway.platform:8410"}
+            - {name: CONTROLLER_PACKAGE_STORE_URL, value: "http://package-store.platform"}
+            - name: CONTROLLER_OTEL_EXPORTER_OTLP_ENDPOINT
+              value: "http://otel-collector.platform:4318"
+            - name: CONTROLLER_MODEL_PRICES
+              value: '{"kurum-ici-llm@2026-09": [0.0, 0.0]}'
+          readinessProbe:
+            httpGet: {path: /healthz, port: 8403}
+          resources:
+            requests: {cpu: 50m, memory: 96Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: runtime-controller
+  namespace: agent-runs
+spec:
+  selector: {app: runtime-controller}
+  ports: [{port: 8403, targetPort: 8403}]

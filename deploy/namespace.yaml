@@ -1,0 +1,41 @@
+# Boxes run here. The controller can create Jobs and Secrets in this namespace only.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: agent-runs
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: runtime-controller
+  namespace: agent-runs
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: runtime-controller
+  namespace: agent-runs
+rules:
+  - apiGroups: [batch]
+    resources: [jobs]
+    verbs: [get, list, create, patch, delete]
+  # Write only: the controller never reads a run token or key back.
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: runtime-controller
+  namespace: agent-runs
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: runtime-controller
+subjects:
+  - kind: ServiceAccount
+    name: runtime-controller
+    namespace: agent-runs

@@ -111,7 +111,7 @@ class Guard:
         except McpRefused as exc:
             status = REFUSALS.get(type(exc), "error")
             # The gateway's code and rule only, never its message, the arguments or the output.
-            if said := " ".join(filter(None, (exc.reason, exc.rule))):
+            if said := " ".join(str(part) for part in (exc.reason, exc.rule) if part):
                 why = {"summary": said[:200]}
             if not isinstance(exc, McpForbidden):
                 raise self.fail(exc) from None

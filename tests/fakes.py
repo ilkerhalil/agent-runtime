@@ -81,7 +81,7 @@ class Fakes:
         self.model_delay = 0.0
         self.tool_delay = 0.0
         self.mcp_refusal: tuple[int, str] | None = None
-        self.mcp_rule: str | None = None
+        self.mcp_rule: int | None = None
         self.resolve_status = 200
         self.frozen = False
         self.on_tool: Callable[[], None] = lambda: None

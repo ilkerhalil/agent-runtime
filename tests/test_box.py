@@ -142,7 +142,7 @@ def test_a_freeze_during_the_run_stops_the_next_call(box, agent) -> None:
     ],
 )
 def test_gateway_refusals_end_the_run(box, agent, status, code, run_status, error) -> None:
-    box.fakes.mcp_refusal = (status, code)
+    box.fakes.mcp_refusal, box.fakes.mcp_rule = (status, code), 2
 
     result = box(agent())
 
@@ -170,10 +170,10 @@ def test_a_denied_call_is_told_to_the_model(box, agent) -> None:
 @pytest.mark.parametrize(
     ("http", "code", "rule", "step_status", "summary"),
     [
-        (403, "policy_denied", "rule-3", "denied", "policy_denied rule-3"),
+        (403, "policy_denied", 3, "denied", "policy_denied 3"),
         (403, "tool_not_in_grant", None, "denied", "tool_not_in_grant"),
         (423, "agent_frozen", None, "frozen", "agent_frozen"),
-        (503, "policy_unavailable", "r" * 300, "unavailable", ("policy_unavailable " + "r" * 181)),
+        (503, "policy_" + "u" * 300, None, "unavailable", "policy_" + "u" * 193),
         (500, "upstream_error", None, "error", None),
     ],
 )

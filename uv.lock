@@ -4,9 +4,9 @@ requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.15' and platform_python_implementation != 'PyPy' and sys_platform == 'win32'",
     "python_full_version >= '3.15' and platform_python_implementation == 'PyPy' and sys_platform == 'win32'",
-    "python_full_version == '3.14.*' and sys_platform == 'win32'",
     "python_full_version >= '3.15' and platform_python_implementation != 'PyPy' and sys_platform != 'win32'",
     "python_full_version >= '3.15' and platform_python_implementation == 'PyPy' and sys_platform != 'win32'",
+    "python_full_version == '3.14.*' and sys_platform == 'win32'",
     "python_full_version == '3.14.*' and sys_platform != 'win32'",
     "python_full_version < '3.14' and sys_platform == 'win32'",
     "python_full_version < '3.14' and sys_platform != 'win32'",
@@ -32,6 +32,7 @@ box = [
     { name = "langgraph" },
     { name = "opentelemetry-exporter-otlp-proto-http" },
     { name = "opentelemetry-sdk" },
+    { name = "platform-content-client" },
 ]
 controller = [
     { name = "fastapi" },
@@ -64,6 +65,7 @@ requires-dist = [
     { name = "langgraph", marker = "extra == 'box'", specifier = ">=1.0" },
     { name = "opentelemetry-exporter-otlp-proto-http", marker = "extra == 'box'", specifier = ">=1.29" },
     { name = "opentelemetry-sdk", marker = "extra == 'box'", specifier = ">=1.29" },
+    { name = "platform-content-client", marker = "extra == 'box'", directory = "../platform-ops/content-store/client" },
     { name = "platform-contracts", directory = "../platform-ops/contracts" },
     { name = "pydantic-settings", marker = "extra == 'controller'", specifier = ">=2.6" },
     { name = "pyyaml", specifier = ">=6" },
@@ -1870,6 +1872,17 @@ sdist = { url = "https://files.pythonhosted.org/packages/5a/82/42f767fc1c1143d6f
 wheels = [
     { url = "https://files.pythonhosted.org/packages/f1/d9/7fb5aa316bc299258e68c73ba3bddbc499654a07f151cba08f6153988714/pathspec-1.1.1-py3-none-any.whl", hash = "sha256:a00ce642f577bf7f473932318056212bc4f8bfdf53128c78bbd5af0b9b20b189", size = 57328, upload-time = "2026-04-27T01:46:07.06Z" },
 ]
+
+[[package]]
+name = "platform-content-client"
+version = "0.1.0"
+source = { directory = "../platform-ops/content-store/client" }
+dependencies = [
+    { name = "httpx" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "httpx", specifier = ">=0.27" }]
 
 [[package]]
 name = "platform-contracts"

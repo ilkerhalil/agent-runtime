@@ -16,11 +16,15 @@ def main() -> None:
     from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
     from . import env
+    from .content import Refs
     from .run import run
 
     box = env.load()
     provider = TracerProvider(resource=Resource.create({"service.name": "agent-box"}))
-    provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(timeout=5)))
+    refs = Refs()
+    provider.add_span_processor(refs)
+    exporter = refs.exporter(OTLPSpanExporter(timeout=5))
+    provider.add_span_processor(BatchSpanProcessor(exporter))
     delivered = run(box, provider.get_tracer("agent_box"), stop)
     provider.shutdown()
     sys.stdout.flush()

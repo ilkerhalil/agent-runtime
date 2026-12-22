@@ -11,8 +11,12 @@ from langchain.agents import create_agent
 from langchain_core.messages import BaseMessage, HumanMessage
 from langchain_core.tools import BaseTool
 from langgraph.errors import GraphRecursionError
+from langgraph.types import Command
 
-from .guard import BoxError, GuardedChatModel
+from .approval import Decisions, Paused
+from .guard import BoxError, Guard, GuardedChatModel
+
+CORRECTION_ID = "output-correction"
 
 
 @dataclass(frozen=True)
@@ -21,6 +25,7 @@ class AgentContext:
 
     model: GuardedChatModel
     tools: list[BaseTool]
+    workspace: Path | None = None  # the clone, for an agent with a `repo:` data scope
 
 
 def system_prompt(root: Path, skills: dict[str, str]) -> str:
@@ -56,33 +61,65 @@ def _parse(text: str, schema: dict[str, Any]) -> tuple[Any, str | None]:
     return value, None if error is None else error.message
 
 
-def answer(
-    graph: Any, run_input: dict[str, Any], schema: dict[str, Any] | None, max_steps: int
-) -> Any:
-    """Run the graph on the input. With an output schema, ask for one correction if needed."""
+def _interrupts(state: Any) -> list[Any]:
+    return [interrupt for task in state.tasks for interrupt in task.interrupts]
+
+
+def _start(state: Any, run_input: dict[str, Any], decisions: Decisions) -> Any:
+    """What to invoke the graph with: a new run, the decisions on a paused one, nothing to
+    continue one whose box died, or False when the graph had already finished."""
+    if pending := _interrupts(state):
+        decided = {i.id: decisions.find(i.value) for i in pending}
+        if all(decided.values()):
+            return Command(resume=decided)
+        # The box died before :suspend: ask again.
+        raise Paused([i.value for i in pending])
+    if state.next:
+        return None
+    if state.values:
+        return False
     text = run_input.get("text") if set(run_input) == {"text"} else None
     if not isinstance(text, str):
         text = json.dumps(run_input, ensure_ascii=False)
-    messages: list[BaseMessage] = [HumanMessage(text)]
+    return {"messages": [HumanMessage(text)]}
+
+
+def answer(
+    graph: Any, run_input: dict[str, Any], schema: dict[str, Any] | None, guard: Guard, run_id: str
+) -> Any:
+    """Run the graph on the input, or continue it from its checkpoint. With an output schema,
+    ask for one correction if needed. Raises Paused when a call needs a person."""
     # Graph super-steps, not model calls: this only stops loops that call neither model nor tool.
-    config = {"recursion_limit": 4 * max_steps + 10}
-    for attempt in (1, 2):
+    config = {"configurable": {"thread_id": run_id}, "recursion_limit": 4 * guard.max_steps + 10}
+    state = graph.get_state(config)
+    guard.restore(state.values.get("messages", []))
+    if state.next:
+        guard.finished.update(guard.platform.finished_calls())
+    payload = _start(state, run_input, guard.decisions)
+    while True:
         try:
-            messages = graph.invoke({"messages": messages}, config)["messages"]
+            if payload is not False:
+                # "sync": a step is saved before the next one starts.
+                graph.invoke(payload, config, durability="sync")
         except GraphRecursionError:
             raise BoxError("step_limit", "the graph did not finish") from None
+        state = graph.get_state(config)
+        if _interrupts(state):
+            if not guard.asked:
+                raise BoxError("interrupt_unsupported", "only approvals can pause a run")
+            guard.platform.save_finished_calls(guard.finished)
+            raise Paused(sorted(guard.asked, key=lambda r: r["tool_call_id"]))
+        messages: list[BaseMessage] = state.values["messages"]
         output = messages[-1].text
         if schema is None:
             return output
         value, problem = _parse(output, schema)
         if problem is None:
             return value
-        if attempt == 1:
-            messages = [
-                *messages,
-                HumanMessage(
-                    f"Your answer does not match the required format ({problem}). "
-                    f"Reply with JSON only, matching this schema: {json.dumps(schema)}"
-                ),
-            ]
-    raise BoxError("output_invalid", "the answer does not match output_schema")
+        if any(m.id == CORRECTION_ID for m in messages):
+            raise BoxError("output_invalid", "the answer does not match output_schema")
+        correction = (
+            f"Your answer does not match the required format ({problem}). "
+            f"Reply with JSON only, matching this schema: {json.dumps(schema)}"
+        )
+        payload = {"messages": [HumanMessage(correction, id=CORRECTION_ID)]}

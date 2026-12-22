@@ -20,6 +20,7 @@ box = [
     "langgraph>=1.0",
     "opentelemetry-sdk>=1.29",
     "opentelemetry-exporter-otlp-proto-http>=1.29",
+    "platform-content-client",
 ]
 controller = [
     "fastapi>=0.115",
@@ -42,6 +43,7 @@ dev = [
 [tool.uv.sources]
 agent-runtime = { workspace = true }
 platform-contracts = { path = "../platform-ops/contracts" }
+platform-content-client = { path = "../platform-ops/content-store/client" }
 docket-runner = { path = "../agent-runner", editable = true }
 docket-sdk = { path = "../agent-registry-sdk", editable = true }
 

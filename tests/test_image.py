@@ -3,14 +3,19 @@
 Needs `docker build --target box ... -t agent-runtime-box:test` first.
 """
 
+import functools
 import subprocess
 import threading
 import time
+import zipfile
 from collections.abc import Iterator
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 from fakes import STATEMENT, Fakes
+
+from runtime_controller.boxes import package_index
 
 IMAGE = "agent-runtime-box:test"
 NAME = "agent-runtime-box-test"
@@ -96,3 +101,48 @@ def test_sigterm_while_the_box_is_still_starting_is_not_lost(
 
     assert box.returncode == 0
     assert [r["status"] for r in fakes.results] == ["cancelled"]
+
+
+def index_of_one_package(root: Path) -> None:
+    """A PEP 503 index that holds `tinypkg` 1.0 and nothing else."""
+    folder = root / "simple" / "tinypkg"
+    folder.mkdir(parents=True)
+    wheel = "tinypkg-1.0-py3-none-any.whl"
+    with zipfile.ZipFile(folder / wheel, "w") as archive:
+        archive.writestr("tinypkg.py", "")
+        info = "tinypkg-1.0.dist-info"
+        archive.writestr(f"{info}/METADATA", "Metadata-Version: 2.1\nName: tinypkg\nVersion: 1.0\n")
+        tags = "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+        archive.writestr(f"{info}/WHEEL", tags)
+        archive.writestr(f"{info}/RECORD", "")
+    (folder / "index.html").write_text(f'<a href="{wheel}">{wheel}</a>', encoding="utf-8")
+
+
+def pip(env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    command = ["docker", "run", "--rm", "--read-only", "--cap-drop", "ALL", "--memory", "256m",
+               "--tmpfs", "/work:uid=10001", "-e", "HOME=/work", "-e", "TMPDIR=/work",
+               "--add-host", f"{HOST}:host-gateway"]  # fmt: skip
+    for key, value in env.items():
+        command += ["-e", f"{key}={value}"]
+    install = "git --version && pip install --no-cache-dir --target /work/lib tinypkg"
+    return subprocess.run(
+        [*command, IMAGE, "sh", "-c", install], capture_output=True, text=True, timeout=120
+    )
+
+
+def test_a_box_has_git_and_installs_only_from_the_configured_index(tmp_path: Path) -> None:
+    index_of_one_package(tmp_path)
+    handler = functools.partial(SimpleHTTPRequestHandler, directory=str(tmp_path))
+    server = ThreadingHTTPServer(("0.0.0.0", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        configured = pip(package_index(f"http://{HOST}:{server.server_port}/simple"))
+        closed = pip(package_index(None))
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert configured.returncode == 0, configured.stderr
+    assert "Successfully installed tinypkg-1.0" in configured.stdout
+    assert closed.returncode != 0 and "git version" in closed.stdout
+    assert "No matching distribution" in closed.stderr

@@ -21,6 +21,8 @@ from docket.grants import issue_grant
 from docket.manifest import AgentManifest
 from docket.payload import build_signed_payload
 from docket.signers import Ed25519Signer
+from fake_approvals import ApprovalPlatform
+from fake_git import GitServer
 
 from agent_box.env import BoxEnv
 
@@ -63,8 +65,18 @@ def default_model(messages: list[dict[str, Any]], tools: list[str]) -> dict[str,
 
 
 def tool_call(name: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
-    function = {"name": name, "arguments": json.dumps(args or {})}
-    return {"content": None, "tool_calls": [{"id": "c1", "type": "function", "function": function}]}
+    return tool_calls((name, args or {}))
+
+
+def tool_calls(*calls: tuple[str, dict[str, Any]]) -> dict[str, Any]:
+    """One model turn that asks for these calls, ids c1, c2, ..."""
+    return {
+        "content": None,
+        "tool_calls": [
+            {"id": f"c{i}", "type": "function", "function": {"name": n, "arguments": json.dumps(a)}}
+            for i, (n, a) in enumerate(calls, 1)
+        ],
+    }
 
 
 class Fakes:
@@ -81,7 +93,7 @@ class Fakes:
         self.model_delay = 0.0
         self.tool_delay = 0.0
         self.mcp_refusal: tuple[int, str] | None = None
-        self.mcp_rule: str | None = None
+        self.mcp_rule: int | None = None
         self.resolve_status = 200
         self.frozen = False
         self.on_tool: Callable[[], None] = lambda: None
@@ -92,6 +104,11 @@ class Fakes:
         self.spans: list[bytes] = []
         self.keys: dict[str, dict[str, Any]] = {}
         self.litellm_down = False
+        self.approvals = ApprovalPlatform()
+        self.content: dict[str, dict[str, Any]] = {}  # "<step id>/<part>" -> body
+        self.content_status = 200
+        self.content_delay = 0.0
+        self.git: GitServer | None = None
         fakes = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -101,9 +118,15 @@ class Fakes:
                 pass
 
             def do_GET(self) -> None:
-                fakes.handle(self, None)
+                if self.path.startswith("/git/"):
+                    fakes.serve_git(self)
+                else:
+                    fakes.handle(self, None)
 
             def do_POST(self) -> None:
+                if self.path.startswith("/git/"):
+                    fakes.serve_git(self)
+                    return
                 raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 if self.path == "/v1/traces":
                     fakes.spans.append(raw)
@@ -111,10 +134,16 @@ class Fakes:
                     return
                 fakes.handle(self, json.loads(raw or b"{}"))
 
+            do_PUT = do_POST
+
         self.server = ThreadingHTTPServer((bind, 0), Handler)
         self.server.daemon_threads = True
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.url = f"http://{host}:{self.server.server_port}"
+
+    def serve_git(self, handler: BaseHTTPRequestHandler) -> None:
+        assert self.git is not None
+        self.git.serve(handler, self.signer, RUN_ID)
 
     def close(self) -> None:
         self.server.shutdown()
@@ -149,8 +178,9 @@ class Fakes:
         )
         return json.dumps({"keys": [{"kty": "OKP", "crv": "Ed25519", "kid": "k1", "x": b64(raw)}]})
 
-    def run_token(self) -> str:
+    def run_token(self, **more: str) -> str:
         claims = {"sub": "sub_123", "subject_type": "customer", "chain": ["statement-summary"]}
+        claims |= more
         return f"{b64(b'{}')}.{b64(json.dumps(claims).encode())}.c2ln"
 
     def box_env(self, digest: str, work: Path, **changes: Any) -> dict[str, str]:
@@ -195,7 +225,10 @@ class Fakes:
         path = handler.path.partition("?")[0]
         headers = {k.lower(): v for k, v in handler.headers.items()}
         self.requests.append((handler.command, handler.path, headers, body))
-        status, reply = self.route(path, headers, body)
+        if "/checkpoints" in path or path.endswith(":suspend"):
+            status, reply = self.approvals.route(handler.command, handler.path, body)
+        else:
+            status, reply = self.route(path, headers, body)
         self.send(handler, status, reply)
 
     def route(self, path: str, headers: dict[str, str], body: Any) -> tuple[int, Any]:
@@ -219,13 +252,15 @@ class Fakes:
             return self.mcp(body)
         if path == "/v1/chat/completions":
             return self.completion(body)
+        if path.startswith("/content/"):
+            return self.store(path, headers, body)
         if path.startswith("/key/"):
             return self.litellm(path, headers, body)
         return 404, {}
 
     def platform(self, path: str, body: Any) -> tuple[int, Any]:
         if path.endswith("/input"):
-            return 200, {"input": self.input}
+            return 200, {"input": self.input, "resume": self.approvals.resume}
         if path.endswith("/events"):
             self.events += body["events"]
             return 200, {"last_seq": len(self.events)}
@@ -233,6 +268,16 @@ class Fakes:
             self.results.append(body)
             return 204, b""
         return 404, {}
+
+    def store(self, path: str, headers: dict[str, str], body: Any) -> tuple[int, Any]:
+        time.sleep(self.content_delay)
+        if self.content_status != 200:
+            return self.content_status, {}
+        if not headers.get("authorization", "").startswith("Bearer "):
+            return 401, {}
+        *_, run_id, _, step_id, part = path.split("/")
+        self.content[f"{step_id}/{part}"] = body
+        return 200, {"ref": f"content://{run_id}/{step_id}/{part}", "digests": []}
 
     def envelope(self) -> dict[str, Any]:
         manifest = self.manifest
@@ -290,6 +335,10 @@ class Fakes:
                 if self.mcp_rule:
                     error["rule"] = self.mcp_rule
                 return status, {"error": error}
+            params = body["params"]
+            if not self.approvals.allow(params["name"], params.get("arguments") or {}):
+                error = {"code": "approval_required", "message": "no", "status": 403, "rule": 2}
+                return 403, {"error": error}
             result = {"structuredContent": STATEMENT}
         return 200, {"jsonrpc": "2.0", "id": body.get("id"), "result": result}
 

@@ -7,9 +7,10 @@ from typing import Any
 import pytest
 from fakes import CATALOG, TRACEPARENT, Fakes, load_box_env
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
+from agent_box.content import Refs
 from agent_box.run import run
 
 
@@ -42,7 +43,10 @@ class Box:
         self.work = work
         self.spans = InMemorySpanExporter()
         self.provider = TracerProvider()
-        self.provider.add_span_processor(SimpleSpanProcessor(self.spans))
+        refs = Refs()
+        self.provider.add_span_processor(refs)
+        # Batched like in the box, so that exporting never holds up the run.
+        self.provider.add_span_processor(BatchSpanProcessor(refs.exporter(self.spans)))
         self.stop = threading.Event()
 
     def __call__(self, package: Path, **changes: Any) -> dict[str, Any]:
@@ -50,6 +54,7 @@ class Box:
         digest = self.fakes.publish(package)
         env = load_box_env(self.fakes.box_env(digest, self.work, **changes))
         assert run(env, self.provider.get_tracer("test"), self.stop, heartbeat=0.2)
+        self.provider.force_flush()
         assert len(self.fakes.results) == 1
         return self.fakes.results[0]
 

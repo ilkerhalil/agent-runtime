@@ -1,0 +1,17 @@
+#!/bin/sh
+# Install on the git server. The gateway pushes for boxes as `agent-box` and puts the run id in
+# `x-run-id`; such a push may create and update `agent/<run id>` and nothing else. Pushes by
+# anyone else pass here and are ruled by the server's own branch protection.
+[ "$REMOTE_USER" = agent-box ] || exit 0
+
+status=0
+while read -r _ new ref; do
+    if [ -z "$HTTP_X_RUN_ID" ] || [ "$ref" != "refs/heads/agent/$HTTP_X_RUN_ID" ]; then
+        echo "agent pushes may only write agent/<run id>, not $ref" >&2
+        status=1
+    elif ! printf '%s' "$new" | grep -q '[^0]'; then
+        echo "agent pushes may not delete $ref" >&2
+        status=1
+    fi
+done
+exit $status

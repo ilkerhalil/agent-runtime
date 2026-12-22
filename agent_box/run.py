@@ -26,12 +26,17 @@ from docket_runner import (
     ToolRegistry,
     ToolSpec,
 )
+from platform_content_client import ContentClient
 
 from . import package
+from .approval import Decisions, Paused
+from .checkpoint import PlatformSaver
+from .content import Content
 from .engine import AgentContext, answer, build_graph
 from .env import BoxEnv
 from .guard import BoxError, Guard, GuardedChatModel
 from .platform import Platform, PlatformError
+from .workspace import Workspace, repo_of
 
 MODEL_TIMEOUT = 120.0
 
@@ -46,9 +51,17 @@ def verifier(jwks: str) -> Ed25519Signer:
 
 
 class Run:
-    def __init__(self, env: BoxEnv, platform: Platform, tracer: Any, stop: threading.Event) -> None:
+    def __init__(
+        self,
+        env: BoxEnv,
+        platform: Platform,
+        content: Content,
+        tracer: Any,
+        stop: threading.Event,
+    ) -> None:
         self.env = env
         self.platform = platform
+        self.content = content
         self.tracer = tracer
         self.stop = stop
         self.cost_usd = 0.0
@@ -69,7 +82,8 @@ class Run:
             raise BoxError("engine_unsupported", "only the langgraph engine is available")
         root = env.work_dir / "package"
         package.unpack(files, root)
-        run_input = self.platform.input()
+        run_input, resume = self.platform.input()
+        self.decisions = Decisions(resume)
         claims = env.claims
 
         keys = verifier(env.registry_public_key)
@@ -127,7 +141,7 @@ class Run:
         max_steps = min(env.max_steps, spec["limits"]["max_steps"])
         max_seconds = min(env.max_seconds, spec["limits"]["max_seconds"])
         self.deadline = min(self.deadline, time.monotonic() + max_seconds)
-        guard = Guard(ctx, max_steps, self.platform)
+        guard = Guard(ctx, max_steps, self.platform, self.content, self.decisions)
         done = threading.Event()
         outcome: list[Any] = []
 
@@ -142,11 +156,23 @@ class Run:
                     temperature=0,
                     timeout=min(max_seconds, MODEL_TIMEOUT),
                 )
-                context = AgentContext(model, [guard.tool(name) for name in ctx.allowed_tools])
+                tools = [guard.tool(name) for name in ctx.allowed_tools]
+                workspace = self._workspace(ctx)
+                context = AgentContext(model, tools, workspace.path if workspace else None)
                 skills = {name: ctx.skill(name) for name in spec["skills"]}
                 graph = build_graph(spec, env.work_dir / "package", context, skills)
-                output = answer(graph, run_input, spec.get("output_schema"), max_steps)
-                guard.check()
+                graph.checkpointer = PlatformSaver(self.platform)
+                schema = spec.get("output_schema")
+                try:
+                    output = answer(graph, run_input, schema, guard, env.run_id)
+                    guard.check()
+                except Paused:
+                    # The box ends here: what it wrote lives on in its branch.
+                    if workspace:
+                        workspace.publish()
+                    raise
+                if workspace:
+                    workspace.publish()
                 outcome.append((output, None))
             except BaseException as exc:  # noqa: B036 - handed to the waiting thread
                 outcome.append((None, guard.failure or exc))
@@ -171,6 +197,22 @@ class Run:
             raise error
         return output
 
+    def _call_tool(self, session: McpSession, name: str, args: dict[str, Any]) -> Any:
+        result = session.call_tool(name, args)
+        self.content.result(result)  # here, while the call's span is open
+        return result
+
+    def _workspace(self, ctx: RunContext) -> Workspace | None:
+        repo = repo_of(ctx.scopes)
+        if repo is None:
+            return None
+        env = self.env
+        url = f"{env.gateway_url}/git/{repo}.git"
+        headers = ctx.mcp_headers(env.run_token)
+        workspace = Workspace(url, env.work_dir / "repo", env.run_id, env.agent, headers)
+        workspace.clone()
+        return workspace
+
     def _connect_tools(self, ctx: RunContext) -> None:
         """Register the manifest's tools from the gateway's MCP server."""
         if not ctx.allowed_tools:
@@ -185,7 +227,7 @@ class Run:
             ctx.tools.register(
                 ToolSpec(
                     name=name,
-                    handler=functools.partial(session.call_tool, name),
+                    handler=functools.partial(self._call_tool, session, name),
                     description=live[name].description,
                     parameters=live[name].input_schema,
                 )
@@ -209,13 +251,25 @@ def _status(exc: BaseException, stopped: bool) -> tuple[str, str]:
 def run(env: BoxEnv, tracer: Any, stop: threading.Event, heartbeat: float = 20.0) -> bool:
     """Run once and report. True if platform-api got the result."""
     platform = Platform(env.gateway_url, env.run_id, env.run_token, heartbeat)
-    current = Run(env, platform, tracer, stop)
+    content = Content(ContentClient(env.gateway_url, env.run_id, env.run_token))
+    current = Run(env, platform, content, tracer, stop)
     output, error = None, None
     try:
         output = current.execute()
         status = "completed"
+    except Paused as pause:
+        content.flush()  # :suspend ends the run token
+        cost = round(current.cost_usd, 8)
+        answered = platform.suspend(pause.requests, cost)
+        # 401 and 409: a cancel or freeze closed the run, or :suspend already took effect.
+        if answered in (200, 401, 409):
+            return True
+        print(f"run {env.run_id}: not suspended, HTTP {answered}", file=sys.stderr)
+        error = {"code": "suspend_failed", "message": "the run ended: suspend_failed"}
+        return platform.result("failed", None, error, cost)
     except BaseException as exc:  # noqa: B036 - every ending is reported
         status, code = _status(exc, stop.is_set())
         error = {"code": code, "message": f"the run ended: {code}"}
         print(f"run {env.run_id}: {status} {code} ({type(exc).__name__})", file=sys.stderr)
+    content.flush()
     return platform.result(status, output, error, round(current.cost_usd, 8))

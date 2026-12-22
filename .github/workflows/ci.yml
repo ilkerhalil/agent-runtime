@@ -34,7 +34,7 @@ jobs:
         run: |
           for target in box controller; do
             docker build --target "$target" \
-              --build-context contracts=../platform-ops/contracts \
+              --build-context contracts=../platform-ops/contracts --build-context content=../platform-ops/content-store/client \
               --build-context sdk=../agent-registry-sdk \
               --build-context runner=../agent-runner \
               -t "agent-runtime-$target:test" .

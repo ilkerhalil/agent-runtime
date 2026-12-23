@@ -725,12 +725,14 @@ version = "0.3.0"
 source = { editable = "../agent-registry-sdk" }
 dependencies = [
     { name = "cryptography" },
+    { name = "jsonschema" },
     { name = "pydantic" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "cryptography", specifier = ">=42" },
+    { name = "jsonschema", specifier = ">=4.21" },
     { name = "pydantic", specifier = ">=2.7" },
 ]
 
@@ -740,6 +742,7 @@ dev = [
     { name = "pytest", specifier = ">=8.3" },
     { name = "pytest-cov", specifier = ">=5.0" },
     { name = "ruff", specifier = ">=0.7" },
+    { name = "types-jsonschema" },
 ]
 
 [[package]]

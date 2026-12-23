@@ -3,11 +3,14 @@ import threading
 import time
 from pathlib import Path
 
+import httpx
+import openai
 import pytest
 from fakes import MODEL, STATEMENT, TRACE_ID, Fakes, answer_from_tool, default_model, tool_call
 from platform_contracts import validate_span
 
 from agent_box import env as box_env
+from agent_box.run import _status
 
 ANSWER = f"Dönem borcunuz {STATEMENT['period_debt']} TL, son ödeme {STATEMENT['due_date']}."
 
@@ -149,8 +152,29 @@ def test_gateway_refusals_end_the_run(box, agent, status, code, run_status, erro
     assert len(calls(box.fakes, "/v1/chat/completions")) == 1
 
 
-def test_a_denied_call_is_told_to_the_model(box, agent) -> None:
-    box.fakes.mcp_refusal = (403, "tool_not_in_grant")
+@pytest.mark.parametrize(
+    ("message", "status"),
+    [
+        ("agent is frozen", ("frozen", "agent_frozen")),
+        ("model is frozen", ("failed", "model_frozen")),
+    ],
+)
+def test_the_model_gate_says_what_is_frozen(message, status) -> None:
+    response = httpx.Response(423, request=httpx.Request("POST", "http://gateway/v1"))
+    error = openai.APIStatusError(message, response=response, body=None)
+    assert _status(error, stopped=False) == status
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "told"),
+    [
+        (403, "tool_not_in_grant", "the call was denied by policy"),
+        (423, "tool_frozen", "the tool is closed for now; do not call it again"),
+        (423, "writes_frozen", "the tool is closed for now; do not call it again"),
+    ],
+)
+def test_a_denied_call_is_told_to_the_model(box, agent, status, code, told) -> None:
+    box.fakes.mcp_refusal = (status, code)
 
     def model(messages, tools):
         if any(m["role"] == "tool" for m in messages):
@@ -161,7 +185,7 @@ def test_a_denied_call_is_told_to_the_model(box, agent) -> None:
     result = box(agent())
 
     assert result["status"] == "completed"
-    assert result["result"] == "yapamam: the call was denied by policy"
+    assert result["result"] == "yapamam: " + told
     tool_span = next(s for s in box.spans.get_finished_spans() if s.name == "execute_tool")
     assert tool_span.attributes["platform.policy.decision"] == "deny"
 

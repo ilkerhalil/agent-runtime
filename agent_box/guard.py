@@ -224,13 +224,18 @@ class Guard:
             # The gateway's code and rule only, never its message, the arguments or the output.
             if said := " ".join(str(part) for part in (exc.reason, exc.rule) if part):
                 outcome["summary"] = said[:200]
+            if exc.reason in ("tool_frozen", "writes_frozen"):
+                raise ToolException("the tool is closed for now; do not call it again") from None
             if not isinstance(exc, McpForbidden):
                 raise self.fail(exc) from None
             if needs_approval(exc):
                 return None
             raise ToolException("the call was denied by policy") from None
         except McpError:
-            raise ToolException("the tool failed") from None
+            raise ToolException(
+                "the tool failed; if it changes anything, its outcome is unknown: "
+                "do not report it as not done"
+            ) from None
         except AgentFrozen as exc:
             outcome["status"] = "frozen"
             raise self.fail(exc) from None

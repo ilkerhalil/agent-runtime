@@ -61,6 +61,8 @@ The smaller of manifest and environment wins for time, steps and budget. Streami
 
 A `step_finished` event of a tool call has `status` `ok`, `denied` (403), `frozen` (423),
 `unavailable` (503) or `error`; a refusal carries the gateway's code and rule in `summary`.
+A frozen agent ends the run. A frozen tool (`tool_frozen`, `writes_frozen`) only closes the call:
+the model is told and goes on. A frozen model fails the run with `model_frozen`.
 
 Beyond the contract the box reads `MODEL_PRICES` (`{"model": [input, output]}`, USD per million
 tokens), and expects `REGISTRY_PUBLIC_KEY` to be a JWKS of Ed25519 keys.

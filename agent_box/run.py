@@ -44,6 +44,8 @@ from .tool_search import offered_tools
 from .workspace import Workspace, repo_of
 
 MODEL_TIMEOUT = 120.0
+# Longer than the gateway waits (310 s), which knows how long each tool may take.
+TOOL_TIMEOUT = 320.0
 
 
 def verifier(jwks: str) -> Ed25519Signer:
@@ -273,7 +275,8 @@ class Run:
         if not ctx.allowed_tools:
             return
         url = f"{self.env.gateway_url}/mcp"
-        session = McpSession(HttpTransport(url, headers=ctx.mcp_headers(self.env.run_token)))
+        session = McpSession(HttpTransport(url, headers=ctx.mcp_headers(self.env.run_token),
+                                           timeout=TOOL_TIMEOUT))  # fmt: skip
         session.initialize()
         live = {tool.name: tool for tool in session.list_tools()}
         for name in ctx.allowed_tools:
@@ -305,6 +308,10 @@ def _status(exc: BaseException, stopped: bool) -> tuple[str, str]:
     if isinstance(exc, AgentFrozen) or getattr(exc, "code", None) == "agent_frozen":
         return "frozen", "agent_frozen"
     if isinstance(exc, ManifestRejected) and getattr(cause, "status", None) == 423:
+        return "frozen", "agent_frozen"
+    if getattr(exc, "status_code", None) == 423:  # the model gate
+        if "model is frozen" in str(exc):
+            return "failed", "model_frozen"
         return "frozen", "agent_frozen"
     if stopped:
         return "cancelled", "cancelled"

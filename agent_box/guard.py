@@ -26,6 +26,7 @@ from docket_runner import (
     Usage,
     trace_headers,
 )
+from jsonschema import Draft202012Validator
 from langchain_core.messages import (
     AIMessage,
     BaseMessage,
@@ -190,6 +191,12 @@ class Guard:
         request = {"tool": name, "arguments": args, "tool_call_id": call_id}
         decision = None if call_id is None else self.decisions.take(request)
         if decision is None:
+            # The model may correct itself; a person must not be asked about a broken call.
+            spec = self.ctx.tools.get(name)
+            schema = (spec.parameters if spec else None) or {}
+            if error := next(iter(Draft202012Validator(schema).iter_errors(args)), None):
+                outcome["summary"] = "invalid_arguments"
+                raise ToolException(f"wrong arguments, the call was not made: {error.message}")
             result = self._invoke(name, args, outcome)
             if result is not None:
                 return result

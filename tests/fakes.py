@@ -325,7 +325,7 @@ class Fakes:
         if method == "initialize":
             result = {"protocolVersion": "2025-11-25", "capabilities": {}}
         elif method == "tools/list":
-            schema = {"type": "object", "properties": {}}
+            schema = {"type": "object", "properties": {"amount": {"type": "number"}}}
             names = ["card.get_statement", "kb.search", "card.create_installment"]
             result = {
                 "tools": [{"name": n, "description": n, "inputSchema": schema} for n in names]

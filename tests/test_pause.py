@@ -126,6 +126,19 @@ def test_the_box_ends_while_waiting_and_the_next_one_repeats_nothing(runs: Runs)
     assert len([r for r in fakes.requests if "/resolve" in r[1]]) == 2 and len(grants) == 2
 
 
+def test_a_person_is_not_asked_about_a_call_with_wrong_arguments(runs: Runs) -> None:
+    turns = iter([tool_calls((WRITE, {"amount": "çok"})), tool_calls((WRITE, TERMS))])
+    runs.fakes.model = lambda messages, tools: next(turns)
+
+    runs.box()
+
+    # The model saw what was wrong and corrected itself; only the right call reached the gateway.
+    assert "the call was not made" in runs.tool_results_seen()[0]
+    assert runs.reached(WRITE) == 1
+    (suspend,) = runs.fakes.approvals.suspends
+    assert suspend["approvals"][0]["arguments"] == TERMS
+
+
 def test_a_denial_reaches_the_model_as_the_tool_result(runs: Runs) -> None:
     runs.box()
     runs.fakes.approvals.decide("Tutar müşteriyle teyit edilmedi")

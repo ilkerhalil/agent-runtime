@@ -89,6 +89,7 @@ class Boxes:
             tenant=request["tenant"],
             agent=request["agent"],
             deadline_seconds=deadline,
+            image=s.copilot_box_image if spec["engine"] == "copilot" else None,
             env={
                 "RUN_ID": run_id,
                 "TRACEPARENT": request["traceparent"],
@@ -98,6 +99,7 @@ class Boxes:
                 "AGENT": request["agent"],
                 "AGENT_VERSION": request["version"],
                 "RUN_ENV": request["env"],
+                "ATTEMPT": str(attempt),
                 "MAX_SECONDS": str(max_seconds),
                 "MAX_STEPS": str(max_steps),
                 "BUDGET_USD": str(budget),
@@ -107,6 +109,11 @@ class Boxes:
                 "OTEL_EXPORTER_OTLP_ENDPOINT": s.otel_exporter_otlp_endpoint,
                 "MODEL_PRICES": json.dumps({model: price}),
                 **package_index(s.package_index_url),
+                **(
+                    {}
+                    if s.tool_search_over is None
+                    else {"TOOL_SEARCH_OVER": str(s.tool_search_over)}
+                ),
             },
         )
         created = state is None and self.provider.create(box)

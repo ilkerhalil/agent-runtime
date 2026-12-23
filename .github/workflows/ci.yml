@@ -32,7 +32,7 @@ jobs:
       - name: Images
         working-directory: agent-runtime
         run: |
-          for target in box controller; do
+          for target in box box-copilot controller; do
             docker build --target "$target" \
               --build-context contracts=../platform-ops/contracts --build-context content=../platform-ops/content-store/client \
               --build-context sdk=../agent-registry-sdk \

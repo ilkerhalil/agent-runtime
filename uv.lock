@@ -40,10 +40,13 @@ controller = [
     { name = "pydantic-settings" },
     { name = "uvicorn" },
 ]
+copilot = [
+    { name = "microsoft-copilot-sdk" },
+]
 
 [package.dev-dependencies]
 dev = [
-    { name = "agent-runtime", extra = ["box", "controller"] },
+    { name = "agent-runtime", extra = ["box", "controller", "copilot"] },
     { name = "mcp" },
     { name = "mypy" },
     { name = "pytest" },
@@ -63,6 +66,7 @@ requires-dist = [
     { name = "langchain", marker = "extra == 'box'", specifier = ">=1.0" },
     { name = "langchain-openai", marker = "extra == 'box'", specifier = ">=1.0" },
     { name = "langgraph", marker = "extra == 'box'", specifier = ">=1.0" },
+    { name = "microsoft-copilot-sdk", marker = "extra == 'copilot'", specifier = "==2.0.16" },
     { name = "opentelemetry-exporter-otlp-proto-http", marker = "extra == 'box'", specifier = ">=1.29" },
     { name = "opentelemetry-sdk", marker = "extra == 'box'", specifier = ">=1.29" },
     { name = "platform-content-client", marker = "extra == 'box'", directory = "../platform-ops/content-store/client" },
@@ -71,11 +75,11 @@ requires-dist = [
     { name = "pyyaml", specifier = ">=6" },
     { name = "uvicorn", marker = "extra == 'controller'", specifier = ">=0.32" },
 ]
-provides-extras = ["box", "controller"]
+provides-extras = ["box", "copilot", "controller"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "agent-runtime", extras = ["box", "controller"], editable = "." },
+    { name = "agent-runtime", extras = ["box", "controller", "copilot"], editable = "." },
     { name = "mcp", specifier = ">=1.24,<2" },
     { name = "mypy", specifier = ">=1.13" },
     { name = "pytest", specifier = ">=8.3" },
@@ -1466,6 +1470,19 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/5c/3e/afcde6bbc733026a8b67e4f3ab9d386facf175f269e766f4bf83fb357ec3/meteorjson-3.13.0-cp315-cp315-win32.whl", hash = "sha256:26721df3ff7dfb6abca8a00f3df246176f2a56d93e0fcc57608b941f15ca6789", size = 123734, upload-time = "2026-12-09T17:06:27.828Z" },
     { url = "https://files.pythonhosted.org/packages/0b/3e/72d764ecdf89539741ba3a05b9cceed14a44f2646795c18487b90fc48d1f/meteorjson-3.13.0-cp315-cp315-win_amd64.whl", hash = "sha256:865e98b1bc9aa68cd7f5b82f21a411565f8f6f2faf9d9dfe033f73e8d93bfea9", size = 123275, upload-time = "2026-12-09T17:06:29.183Z" },
     { url = "https://files.pythonhosted.org/packages/ce/46/2642247cc775537364016d84f1577dc4d468f68c619d2e3746dffdc33144/meteorjson-3.13.0-cp315-cp315-win_arm64.whl", hash = "sha256:28b60c6c6b9fd417707c2bffd020780d737267446f2d3aa403c7c29e98fbec04", size = 125891, upload-time = "2026-12-09T17:06:30.458Z" },
+]
+
+[[package]]
+name = "microsoft-copilot-sdk"
+version = "2.0.16"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "httpx" },
+    { name = "pydantic" },
+    { name = "python-dateutil" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/80/1e/93d9e6ba6044aee59fe99777df68995e62d25027e25aa6a8f8f17ec3bcc7/microsoft_copilot_sdk-2.0.16-py3-none-any.whl", hash = "sha256:749e14f6dd9b8611abcd5c6cfcb9421e17c6e498779c0615687ac9ee3e9846cf", size = 1460921, upload-time = "2026-12-18T16:36:25.462Z" },
 ]
 
 [[package]]

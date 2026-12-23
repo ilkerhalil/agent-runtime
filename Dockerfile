@@ -1,5 +1,5 @@
-# Two images from one file, built from this folder:
-#   docker build --target box|controller \
+# Images from one file, built from this folder (box-copilot also runs `engine: copilot`):
+#   docker build --target box|box-copilot|controller \
 #     --build-context contracts=../platform-ops/contracts \
 #     --build-context content=../platform-ops/content-store/client \
 #     --build-context sdk=../agent-registry-sdk --build-context runner=../agent-runner .
@@ -22,6 +22,17 @@ COPY agent_box ./agent_box
 COPY runtime_controller ./runtime_controller
 RUN uv sync --frozen --no-dev --extra box --no-editable
 
+FROM build AS build-box-copilot
+RUN uv sync --frozen --no-dev --extra box --extra copilot --no-install-project
+# The native runtime, from GitHub releases; COPILOT_CLI_DOWNLOAD_BASE_URL names a mirror. The SDK
+# stages it in a 0700 directory, which the non-root user cannot read.
+ARG COPILOT_CLI_DOWNLOAD_BASE_URL
+RUN XDG_CACHE_HOME=/opt/cache /opt/venv/bin/python -m copilot download-runtime \
+    && chmod -R a+rX /opt/cache
+COPY agent_box ./agent_box
+COPY runtime_controller ./runtime_controller
+RUN uv sync --frozen --no-dev --extra box --extra copilot --no-editable
+
 FROM build AS build-controller
 RUN uv sync --frozen --no-dev --extra controller --no-install-project
 COPY agent_box ./agent_box
@@ -38,10 +49,17 @@ COPY --from=build-controller /opt/venv /opt/venv
 EXPOSE 8403
 CMD ["python", "-m", "runtime_controller"]
 
-FROM runtime AS box
+FROM runtime AS box-base
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
 USER 10001
-COPY --from=build-box /opt/venv /opt/venv
 WORKDIR /work
 CMD ["python", "-m", "agent_box"]
+
+FROM box-base AS box-copilot
+COPY --from=build-box-copilot /opt/venv /opt/venv
+COPY --from=build-box-copilot /opt/cache /opt/cache
+ENV XDG_CACHE_HOME=/opt/cache COPILOT_SKIP_CLI_DOWNLOAD=1
+
+FROM box-base AS box
+COPY --from=build-box /opt/venv /opt/venv

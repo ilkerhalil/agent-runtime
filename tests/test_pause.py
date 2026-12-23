@@ -101,14 +101,18 @@ def test_the_box_ends_while_waiting_and_the_next_one_repeats_nothing(runs: Runs)
     assert suspend["approvals"] == [{"tool": WRITE, "arguments": TERMS, "tool_call_id": "c2"}]
     assert suspend["cost_usd"] == pytest.approx(0.00012)
     assert not fakes.results and not fakes.approvals.executed
-    assert fakes.attestations[-1]["outcome"] == "error"
+    assert fakes.attestations[-1]["outcome"] == "paused"
     assert (runs.model_calls(), runs.reached(READ), runs.reached(WRITE)) == (1, 1, 1)
 
     fakes.approvals.decide("approve")
-    runs.box()
+    runs.box(ATTEMPT=2)
 
     assert runs.last() == ("completed", None)
     assert fakes.approvals.executed == [(WRITE, TERMS)]
+    # Audit sees two parts of one run.
+    first, second = fakes.attestations[-2:]
+    assert (first["run_id"], second["outcome"]) == (second["run_id"], "ok")
+    assert (first.get("attempt"), second.get("attempt")) == (1, 2)
     # One more model call and one more write; the finished read was not repeated.
     assert (runs.model_calls(), runs.reached(READ), runs.reached(WRITE)) == (2, 1, 2)
     assert len(runs.tool_results_seen()) == 2

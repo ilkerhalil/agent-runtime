@@ -3,11 +3,13 @@
 import base64
 import contextvars
 import functools
+import importlib.util
 import json
 import sys
 import threading
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from docket.runtime import AgentFrozen, AgentRuntime
@@ -32,10 +34,11 @@ from . import package
 from .approval import Decisions, Paused
 from .checkpoint import PlatformSaver
 from .content import Content
-from .engine import AgentContext, answer, build_graph
+from .engine import AgentContext, answer, build_graph, input_text, system_prompt
 from .env import BoxEnv
 from .guard import BoxError, Guard, GuardedChatModel
 from .platform import Platform, PlatformError
+from .tool_search import offered_tools
 from .workspace import Workspace, repo_of
 
 MODEL_TIMEOUT = 120.0
@@ -78,8 +81,7 @@ class Run:
             raise package.PackageError("package_invalid", "PACKAGE_REF does not match the digest")
         files = package.read_archive(package.fetch(url, env.run_token), env.package_digest)
         spec = package.read_spec(files, env.tenant, env.agent, env.version)
-        if spec["engine"] != "langgraph":
-            raise BoxError("engine_unsupported", "only the langgraph engine is available")
+        _check_engine(spec, env)
         root = env.work_dir / "package"
         package.unpack(files, root)
         run_input, resume = self.platform.input()
@@ -125,6 +127,7 @@ class Run:
             env=env.env,
             run_id=env.run_id,
             version=env.version,
+            attempt=env.attempt,
             subject_type=claims["subject_type"],
             subject=claims["sub"],
         )
@@ -156,15 +159,32 @@ class Run:
                     temperature=0,
                     timeout=min(max_seconds, MODEL_TIMEOUT),
                 )
-                tools = [guard.tool(name) for name in ctx.allowed_tools]
+                # A code agent picks its tools by name, so it keeps them.
+                over = env.tool_search_over if spec["type"] == "md" else None
+                tools = offered_tools(guard, ctx.allowed_tools, over)
                 workspace = self._workspace(ctx)
-                context = AgentContext(model, tools, workspace.path if workspace else None)
                 skills = {name: ctx.skill(name) for name in spec["skills"]}
-                graph = build_graph(spec, env.work_dir / "package", context, skills)
-                graph.checkpointer = PlatformSaver(self.platform)
+                root = env.work_dir / "package"
                 schema = spec.get("output_schema")
                 try:
-                    output = answer(graph, run_input, schema, guard, env.run_id)
+                    if spec["engine"] == "copilot":
+                        from . import copilot  # the SDK is only in the box-copilot image
+
+                        output = copilot.answer(
+                            env,
+                            guard,
+                            model,
+                            tools,
+                            system_prompt(root, skills),
+                            input_text(run_input),
+                            schema,
+                            self.platform,
+                        )
+                    else:
+                        context = AgentContext(model, tools, workspace.path if workspace else None)
+                        graph = build_graph(spec, root, context, skills)
+                        graph.checkpointer = PlatformSaver(self.platform)
+                        output = answer(graph, run_input, schema, guard, env.run_id)
                     guard.check()
                 except Paused:
                     # The box ends here: what it wrote lives on in its branch.
@@ -232,6 +252,16 @@ class Run:
                     parameters=live[name].input_schema,
                 )
             )
+
+
+def _check_engine(spec: dict[str, Any], env: BoxEnv) -> None:
+    if spec["engine"] == "langgraph":
+        return
+    # A code agent is a LangGraph graph; the other engine only runs what is written in md.
+    if spec["type"] != "md" or importlib.util.find_spec("copilot") is None:
+        raise BoxError("engine_unsupported", "this box cannot run the engine of the package")
+    if not (spec["model"] and env.llm_key and urlsplit(env.llm_base_url).netloc):
+        raise BoxError("provider_missing", "LLM_BASE_URL, LLM_KEY and a model are required")
 
 
 def _status(exc: BaseException, stopped: bool) -> tuple[str, str]:

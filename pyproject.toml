@@ -22,6 +22,8 @@ box = [
     "opentelemetry-exporter-otlp-proto-http>=1.29",
     "platform-content-client",
 ]
+# The Copilot engine, only in the box-copilot image.
+copilot = ["microsoft-copilot-sdk==2.0.16"]
 controller = [
     "fastapi>=0.115",
     "kubernetes>=31",
@@ -31,7 +33,7 @@ controller = [
 
 [dependency-groups]
 dev = [
-    "agent-runtime[box,controller]",
+    "agent-runtime[box,controller,copilot]",
     "mcp>=1.24,<2",
     "mypy>=1.13",
     "pytest>=8.3",

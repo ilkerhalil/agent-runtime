@@ -4,7 +4,7 @@ import time
 from pathlib import Path
 
 import pytest
-from fakes import MODEL, STATEMENT, TRACE_ID, Fakes, answer_from_tool, tool_call
+from fakes import MODEL, STATEMENT, TRACE_ID, Fakes, answer_from_tool, default_model, tool_call
 from platform_contracts import validate_span
 
 from agent_box import env as box_env
@@ -241,6 +241,29 @@ def test_the_budget_ends_the_run(box, agent, limit: str) -> None:
 
 def test_a_model_without_a_price_fails(box, agent) -> None:
     assert_failed(box(agent(), MODEL_PRICES="{}"), "model_unpriced")
+
+
+def _unreadable_call() -> dict:
+    turn = tool_call("card.get_statement")
+    turn["tool_calls"][0]["function"]["arguments"] = '{"id": '
+    return turn
+
+
+@pytest.mark.parametrize("name", ["statement-summary", "claim-triage"])
+def test_an_unreadable_tool_call_is_asked_for_again(box, agent, name: str) -> None:
+    turns = iter([_unreadable_call()])
+    box.fakes.model = lambda messages, tools: next(turns, None) or default_model(messages, tools)
+
+    result = box(agent(name))
+
+    assert (result["status"], result["result"]) == ("completed", ANSWER)
+
+
+def test_unreadable_tool_calls_do_not_end_as_an_empty_answer(box, agent) -> None:
+    box.fakes.model = lambda messages, tools: _unreadable_call()
+
+    assert_failed(box(agent("claim-triage")), "output_invalid")
+    assert len(calls(box.fakes, "/v1/chat/completions")) == 2
 
 
 def test_output_schema_asks_for_one_correction(box, agent) -> None:

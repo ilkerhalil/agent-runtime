@@ -15,6 +15,7 @@ class BoxSpec:
     env: dict[str, str]  # no secrets
     deadline_seconds: int
     attempt: int = 1
+    image: str | None = None  # instead of the configured box image
 
 
 @dataclass(frozen=True)

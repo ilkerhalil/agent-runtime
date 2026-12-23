@@ -29,6 +29,7 @@ from docket_runner import (
 from langchain_core.messages import (
     AIMessage,
     BaseMessage,
+    HumanMessage,
     ToolMessage,
     convert_to_openai_messages,
 )
@@ -45,6 +46,11 @@ from .content import Content
 from .platform import Platform
 
 _CALL_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar("call_id", default=None)
+
+UNREADABLE = (
+    "Your last tool call was not made: its arguments were not a valid JSON object. "
+    "Make the call again with valid JSON."
+)
 
 # Step status of a tool call the gateway refused (HTTP 403, 423, 503).
 REFUSALS: dict[type[McpRefused], str] = {
@@ -80,6 +86,8 @@ class Guard:
         self.finished: dict[str, str] = {}
         self.max_steps = max_steps
         self.platform = platform
+        # How a call that needs a person stops the engine; it must not return an answer.
+        self.pause: Callable[[dict[str, Any]], Any] = interrupt
         self.failure: BaseException | None = None
         self._steps = {"model": 0, "tool": 0}
         self._lock = threading.Lock()
@@ -145,6 +153,14 @@ class Guard:
             self._steps["model"] = sum(isinstance(m, AIMessage) for m in messages)
             self._steps["tool"] = sum(isinstance(m, ToolMessage) for m in messages)
 
+    @property
+    def steps(self) -> dict[str, int]:
+        return dict(self._steps)
+
+    def resume_steps(self, steps: dict[str, int]) -> None:
+        with self._lock:
+            self._steps.update(steps)
+
     def tool_call(self, name: str, args: dict[str, Any], call_id: str | None) -> str:
         step = self._start("tool")
         # A turn, its call id and the arguments: models reuse ids from one turn to the next.
@@ -183,7 +199,7 @@ class Guard:
             # Ends the node. A node that was resumed once still holds that resume value,
             # which was for another call: ask past it.
             while True:
-                interrupt(request)
+                self.pause(request)
         if decision["status"] != "approved":
             outcome["status"] = "denied"
             return f"A person denied this call, so it was not made. Reason: {decision['reason']}"
@@ -265,8 +281,14 @@ class GuardedChatModel(ChatOpenAI):
         **kwargs: Any,
     ) -> ChatResult:
         kwargs["extra_headers"] = {**kwargs.get("extra_headers", {}), **trace_headers()}
-        call = functools.partial(super()._generate, messages, stop, run_manager, **kwargs)
-        return self._guard.model_call(call, messages, kwargs.get("tools") or [])
+        for asked in (messages, [*messages, HumanMessage(UNREADABLE)]):
+            call = functools.partial(super()._generate, asked, stop, run_manager, **kwargs)
+            result = self._guard.model_call(call, asked, kwargs.get("tools") or [])
+            message = result.generations[0].message
+            if not (isinstance(message, AIMessage) and message.invalid_tool_calls):
+                return result
+        # LangGraph takes such an answer for the last one: the run would end well, with no text.
+        raise self._guard.fail(BoxError("output_invalid", "the model's tool calls are unreadable"))
 
     async def _agenerate(
         self,

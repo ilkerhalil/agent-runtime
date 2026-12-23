@@ -30,6 +30,9 @@ class BoxEnv:
     registry_public_key: str
     model_prices: dict[str, tuple[float, float]]
     work_dir: Path
+    # The model searches its tools instead of seeing them when it has more than this many.
+    tool_search_over: int | None = None
+    attempt: int = 1
 
     @property
     def claims(self) -> dict[str, Any]:
@@ -56,6 +59,7 @@ def load(environ: MutableMapping[str, str] | None = None) -> BoxEnv:
         agent=environ["AGENT"],
         version=environ["AGENT_VERSION"],
         env=environ["RUN_ENV"],
+        attempt=int(environ.get("ATTEMPT", "1")),
         max_seconds=int(environ["MAX_SECONDS"]),
         max_steps=int(environ["MAX_STEPS"]),
         budget_usd=float(environ["BUDGET_USD"]),
@@ -64,4 +68,7 @@ def load(environ: MutableMapping[str, str] | None = None) -> BoxEnv:
         registry_public_key=environ["REGISTRY_PUBLIC_KEY"],
         model_prices={name: (float(i), float(o)) for name, (i, o) in prices.items()},
         work_dir=Path(environ.get("WORK_DIR", "/work")),
+        tool_search_over=(
+            int(environ["TOOL_SEARCH_OVER"]) if "TOOL_SEARCH_OVER" in environ else None
+        ),
     )

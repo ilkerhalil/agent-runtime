@@ -49,7 +49,7 @@ def job_manifest(settings: Settings, spec: BoxSpec) -> dict[str, Any]:
     }
     container = {
         "name": "box",
-        "image": settings.box_image,
+        "image": spec.image or settings.box_image,
         "imagePullPolicy": "IfNotPresent",
         "env": env,
         "resources": resources,

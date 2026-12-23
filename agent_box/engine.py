@@ -51,7 +51,7 @@ def build_graph(
     return module.build_graph(context)
 
 
-def _parse(text: str, schema: dict[str, Any]) -> tuple[Any, str | None]:
+def parse_output(text: str, schema: dict[str, Any]) -> tuple[Any, str | None]:
     text = text.strip().removeprefix("```json").removeprefix("```").removesuffix("```")
     try:
         value = json.loads(text)
@@ -59,6 +59,13 @@ def _parse(text: str, schema: dict[str, Any]) -> tuple[Any, str | None]:
         return None, "the answer is not JSON"
     error = next(iter(Draft202012Validator(schema).iter_errors(value)), None)
     return value, None if error is None else error.message
+
+
+def correction(problem: str, schema: dict[str, Any]) -> str:
+    return (
+        f"Your answer does not match the required format ({problem}). "
+        f"Reply with JSON only, matching this schema: {json.dumps(schema)}"
+    )
 
 
 def _interrupts(state: Any) -> list[Any]:
@@ -78,10 +85,12 @@ def _start(state: Any, run_input: dict[str, Any], decisions: Decisions) -> Any:
         return None
     if state.values:
         return False
+    return {"messages": [HumanMessage(input_text(run_input))]}
+
+
+def input_text(run_input: dict[str, Any]) -> str:
     text = run_input.get("text") if set(run_input) == {"text"} else None
-    if not isinstance(text, str):
-        text = json.dumps(run_input, ensure_ascii=False)
-    return {"messages": [HumanMessage(text)]}
+    return text if isinstance(text, str) else json.dumps(run_input, ensure_ascii=False)
 
 
 def answer(
@@ -113,13 +122,9 @@ def answer(
         output = messages[-1].text
         if schema is None:
             return output
-        value, problem = _parse(output, schema)
+        value, problem = parse_output(output, schema)
         if problem is None:
             return value
         if any(m.id == CORRECTION_ID for m in messages):
             raise BoxError("output_invalid", "the answer does not match output_schema")
-        correction = (
-            f"Your answer does not match the required format ({problem}). "
-            f"Reply with JSON only, matching this schema: {json.dumps(schema)}"
-        )
-        payload = {"messages": [HumanMessage(correction, id=CORRECTION_ID)]}
+        payload = {"messages": [HumanMessage(correction(problem, schema), id=CORRECTION_ID)]}

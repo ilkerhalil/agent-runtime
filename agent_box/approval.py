@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from docket_runner import McpRefused, RunnerError
+from docket_runner import McpRefused, RunPaused
 from platform_contracts import args_digest
 
 # The tool result of a call whose approval is spent: an approval covers one attempt at the call,
@@ -13,13 +13,11 @@ SPENT = (
 )
 
 
-class Paused(RunnerError):
+class Paused(RunPaused):
     """The run waits for a person; `requests` is what :suspend takes."""
 
-    code = "paused"
-
     def __init__(self, requests: list[dict[str, Any]]) -> None:
-        super().__init__("the run waits for an approval")
+        super().__init__("the run waits for an approval", requests[0]["tool_call_id"] or "")
         self.requests = requests
 
 

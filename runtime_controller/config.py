@@ -16,6 +16,8 @@ class Settings(BaseSettings):
 
     namespace: str = "agent-runs"
     box_image: str
+    # The box-copilot image, for packages with `engine: copilot`; without it they fail.
+    copilot_box_image: str | None = None
     # Passed to every box.
     gateway_url: str
     llm_base_url: str
@@ -24,6 +26,8 @@ class Settings(BaseSettings):
     model_prices: dict[str, tuple[float, float]]  # USD per million input and output tokens
     # The only Python package index of a box; without it pip and uv install nothing.
     package_index_url: str | None = None
+    # A box with more granted tools than this searches them (GTW-12). Unset: never.
+    tool_search_over: int | None = None
 
     cpu_request: str = "100m"
     cpu_limit: str = "1"

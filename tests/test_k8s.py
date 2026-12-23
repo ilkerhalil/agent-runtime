@@ -288,9 +288,7 @@ def test_a_box_over_its_deadline_is_closed_and_its_key_deleted(
     short = Controller(as_controller, fakes, deadline_grace_seconds=-50)
     short.http.post("/v1/boxes", json=body)
 
-    seen: list[str] = []
-    wait_for(lambda: seen.append(phase(short)) or seen[-1] == "failed", 60)
-    print("PHASES", sorted(set(seen), key=seen.index), len(seen))
+    wait_for(lambda: phase(short) == "failed", 60)
     assert short.http.get(f"/v1/boxes/{RUN_ID}").json()["reason"] == "DeadlineExceeded"
     short.boxes.reconcile()
 
@@ -366,6 +364,9 @@ def test_each_attempt_has_its_own_box_and_key_and_delete_closes_all(
     wait_for(lambda: phase(controller) == "running", 60)
     assert len(jobs(admin)) == 2 and list(fakes.keys) == [f"{RUN_ID}.2"]
     key = fakes.keys[f"{RUN_ID}.2"]
+    (second_job,) = [j for j in jobs(admin) if j.metadata.name.endswith("-2")]
+    box_env = {e.name: e.value for e in second_job.spec.template.spec.containers[0].env}
+    assert box_env["ATTEMPT"] == "2"
     assert (key["max_budget"], key["duration"]) == (0.02, "70s")
     secrets = client.CoreV1Api(admin).list_namespaced_secret(NS).items
     assert len({s.data["LLM_KEY"] for s in secrets}) == 2

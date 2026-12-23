@@ -79,6 +79,11 @@ def tool_calls(*calls: tuple[str, dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 128  # many boxes at once; the default of 5 drops connections
+
+
 class Fakes:
     def __init__(self, bind: str = "127.0.0.1", host: str = "127.0.0.1") -> None:
         """`host` is the name under which the box reaches this server."""
@@ -136,8 +141,7 @@ class Fakes:
 
             do_PUT = do_POST
 
-        self.server = ThreadingHTTPServer((bind, 0), Handler)
-        self.server.daemon_threads = True
+        self.server = Server((bind, 0), Handler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.url = f"http://{host}:{self.server.server_port}"
 

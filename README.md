@@ -25,13 +25,27 @@ Each model call stores `input` (the whole message list), `tools` and `output`; e
 background thread and flushed before the result and before `:suspend`. A span gets its `*_ref`
 only if the write succeeded; a store that is down never fails or slows a run.
 
+## The Copilot engine
+
+`engine: copilot` (md agents only) needs the `box-copilot` image; the controller takes it from
+`CONTROLLER_COPILOT_BOX_IMAGE`. The SDK's native runtime is a separate process without the LLM key
+or an address: each of its model requests comes back to the box and goes through the same
+`GuardedChatModel` as LangGraph's, and each tool call is made by the box through `Guard`. A missing
+`LLM_BASE_URL`, `LLM_KEY` or model stops the box before the runtime starts. Traces are the box's
+own; the SDK's telemetry is off.
+
+A pause saves the session files through platform-api (they hold the run's messages in plain text).
+Only a pause saves them: a second attempt without a saved, not yet resumed session fails with
+`resume_unavailable` instead of repeating calls. `trials/` holds what was measured about the SDK.
+
 ## Pause and resume
 
 A call the gateway refuses with `approval_required` (read in `agent_box/approval.py`) ends the
 box: LangGraph `interrupt()`, then `:suspend` with the calls, and no result. Checkpoints go to
 platform-api (`agent_box/checkpoint.py`), `thread_id` is the run id. The next attempt is a new
 box: it loads the checkpoint, takes the decisions from `/input` and resumes with
-`Command(resume=...)`. A denied call returns the reason as the tool result without calling. An
+`Command(resume=...)`. Each attempt is attested with its `ATTEMPT` number, a paused one with
+outcome `paused`. A denied call returns the reason as the tool result without calling. An
 approved call that the gateway refuses (its approval is already spent, for example because the
 box died after using it) is not asked for again; the model is told the outcome is unknown, so
 a write reaches the tool at most once. `MAX_STEPS` counts all attempts.
@@ -50,6 +64,15 @@ A `step_finished` event of a tool call has `status` `ok`, `denied` (403), `froze
 
 Beyond the contract the box reads `MODEL_PRICES` (`{"model": [input, output]}`, USD per million
 tokens), and expects `REGISTRY_PUBLIC_KEY` to be a JWKS of Ed25519 keys.
+
+## Tool search
+
+`CONTROLLER_TOOL_SEARCH_OVER=<n>` (box: `TOOL_SEARCH_OVER`) makes an md agent with more than `n`
+granted tools see `search_tools` and `call_tool` instead of them. Unset, the default: never. A call
+through `call_tool` is checked, approved and traced as the tool it names. `python
+measure/tool_search.py` compares both ways for 5 to 80 tools; with `MEASURE_MODEL_URL`,
+`MEASURE_MODEL_KEY` and `MEASURE_MODEL_NAME` it asks a real model, which is what the choice of `n`
+needs.
 
 ## Code workspace
 
@@ -128,6 +151,9 @@ gateway (tool step minus the fake tool's own time), run time, and errors by code
 is the page's rough formula, `model pods x parallel requests per pod / share of time in model`.
 
 The script shows that the measurement works; numbers from a laptop and fakes are not capacity.
+On the laptop, with other work running, a box at 5 parallel sometimes stalled for about 10 s
+between two of its requests and in some runs failed with `mcp_error` or `manifest_rejected`
+(0 to 3 of 30); the cause is not known and has to be watched in the cluster.
 To be measured in the company cluster:
 
 - the company model through the real LiteLLM and vLLM: model wait, queue length and KV cache use
@@ -147,7 +173,7 @@ uv sync
 uv run ruff check . && uv run mypy && uv run pytest
 docker build --target box --build-context contracts=../platform-ops/contracts --build-context content=../platform-ops/content-store/client \
   --build-context sdk=../agent-registry-sdk --build-context runner=../agent-runner \
-  -t agent-runtime-box:test .        # and --target controller
-uv run pytest -m image               # the box container, needs the box image
+  -t agent-runtime-box:test .        # and --target controller, box-copilot (-t agent-runtime-box-copilot:test)
+uv run pytest -m image               # the box containers, needs the box and box-copilot images
 uv run pytest -m k8s                 # starts and removes a k3s container (agent-runtime-k3s)
 ```

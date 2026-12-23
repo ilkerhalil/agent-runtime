@@ -93,8 +93,17 @@ def test_sigterm_while_the_box_is_still_starting_is_not_lost(
     fakes: Fakes, agent, tmp_path: Path
 ) -> None:
     box = start(fakes, agent("statement-summary"), tmp_path)
-    running = ["docker", "exec", NAME, "true"]
-    while subprocess.run(running, capture_output=True).returncode != 0:
+    # From the moment Python can catch it (bit 15 of the mask), long before the imports are done.
+    caught = [
+        "docker",
+        "exec",
+        NAME,
+        "grep",
+        "-Eq",
+        "SigCgt:.*[4-7c-f][0-9a-f]{3}$",
+        "/proc/1/status",
+    ]
+    while subprocess.run(caught, capture_output=True).returncode != 0:
         assert box.poll() is None
     subprocess.run(["docker", "stop", "--time", "30", NAME], check=True, capture_output=True)
     box.communicate(timeout=30)

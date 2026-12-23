@@ -174,12 +174,14 @@ def controller(as_controller: client.ApiClient, fakes: Fakes) -> Iterator[Contro
 
 
 def request_for(fakes: Fakes, agent: Callable[..., Path], run_id: str = RUN_ID, **changes: Any):
-    digest = fakes.publish(agent())
+    package = agent()
+    version = yaml.safe_load((package / "agent.yaml").read_text(encoding="utf-8"))["version"]
+    digest = fakes.publish(package)
     return {
         "run_id": run_id,
         "tenant": "kartlar",
         "agent": "statement-summary",
-        "version": "1.1.0",
+        "version": version,
         "env": "pilot",
         "package_ref": f"packages/{digest.removeprefix('sha256:')}.tar.gz",
         "package_digest": digest,

@@ -1,0 +1,35 @@
+[project]
+name = "agent-runtime-trials"
+version = "0.1.0"
+description = "Engine trials (RTM-01, RTM-07) against a fake model; not part of any image we ship"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.27",
+    "langchain>=1.0",
+    "langchain-openai>=1.0",
+    "langgraph>=1.0",
+    "microsoft-copilot-sdk==2.0.16",
+]
+
+[dependency-groups]
+dev = ["mypy>=1.13", "pytest>=8.3", "ruff>=0.7"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+strict = true
+files = ["."]
+exclude = ["^\\.venv/"]

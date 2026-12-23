@@ -6,6 +6,7 @@ from pathlib import Path
 import httpx
 import openai
 import pytest
+import yaml
 from fakes import MODEL, STATEMENT, TRACE_ID, Fakes, answer_from_tool, default_model, tool_call
 from platform_contracts import validate_span
 
@@ -21,7 +22,9 @@ def calls(fakes: Fakes, path: str) -> list[tuple[str, str, dict, object]]:
 
 @pytest.mark.parametrize("name", ["statement-summary", "claim-triage"])
 def test_the_same_job_works_as_code_agent_and_as_md_agent(box, agent, name: str) -> None:
-    result = box(agent(name))
+    package = agent(name)
+    version = yaml.safe_load((package / "agent.yaml").read_text(encoding="utf-8"))["version"]
+    result = box(package)
 
     assert (result["status"], result["result"], result["error"]) == ("completed", ANSWER, None)
     # 2 model calls, 100 input tokens at 1 USD/M and 10 output tokens at 2 USD/M each.
@@ -41,7 +44,7 @@ def test_the_same_job_works_as_code_agent_and_as_md_agent(box, agent, name: str)
     assert fakes.attestations[0]["outcome"] == "ok"
     assert fakes.attestations[0]["subject"] == "sub_123"
     resolve = next(r for r in fakes.requests if "/resolve" in r[1])
-    assert "version=1.1.0" in resolve[1] and "subject_type=customer" in resolve[1]
+    assert f"version={version}" in resolve[1] and "subject_type=customer" in resolve[1]
     events = [(e["type"], e["data"].get("tool") or e["data"].get("name")) for e in fakes.events]
     assert ("step_started", "card.get_statement") in events
     assert ("step_finished", "model") in events

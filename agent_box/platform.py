@@ -42,9 +42,9 @@ class Platform:
     def input(self) -> tuple[dict[str, Any], dict[str, Any] | None]:
         """The run input, and what was decided if this box continues a paused run."""
         try:
-            body = self._http.get(f"{self._run}/input").raise_for_status().json()
+            body = self._request("GET", "input").json()
             value, resume = body["input"], body.get("resume")
-        except (httpx.HTTPError, ValueError, KeyError) as exc:
+        except (PlatformError, ValueError, KeyError) as exc:
             raise PlatformError("the run input cannot be read") from exc
         if not isinstance(value, dict):
             raise PlatformError("the run input is not an object")
@@ -52,14 +52,14 @@ class Platform:
 
     def checkpoint(self, ns: str, checkpoint_id: str | None) -> dict[str, Any] | None:
         params = {"ns": ns} | ({"checkpoint_id": checkpoint_id} if checkpoint_id else {})
-        response = self._send_checkpoint("GET", "checkpoints", params=params)
+        response = self._request("GET", "checkpoints", params=params)
         if response.status_code == 404:
             return None
         found: dict[str, Any] = response.json()
         return found
 
     def put_checkpoint(self, path: str, ns: str, body: dict[str, Any]) -> None:
-        self._send_checkpoint("PUT", path, params={"ns": ns}, json=body)
+        self._request("PUT", path, params={"ns": ns}, json=body)
 
     def finished_calls(self) -> dict[str, str]:
         """What the paused box saved with `save_finished_calls`."""
@@ -76,7 +76,8 @@ class Platform:
         body = {"parent_id": None, "checkpoint": pack(calls), "metadata": pack({})}
         self.put_checkpoint(f"checkpoints/{FINISHED_ID}", FINISHED_NS, body)
 
-    def _send_checkpoint(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
+    def _request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
+        """Retried when platform-api did not answer; only for calls that may be repeated."""
         for attempt in range(ATTEMPTS):
             try:
                 response = self._http.request(method, f"{self._run}/{path}", **kwargs)

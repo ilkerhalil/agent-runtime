@@ -201,6 +201,23 @@ def test_the_step_event_says_why_a_call_was_refused(
     assert "secret detail" not in json.dumps(box.fakes.events)
 
 
+@pytest.mark.parametrize("path", ["/packages/", "/resolve", "/input"])
+@pytest.mark.parametrize(("code", "status"), [(503, "completed"), (403, "failed")])
+def test_an_unanswered_read_is_repeated_and_a_refused_one_is_not(
+    box, agent, monkeypatch, path: str, code: int, status: str
+) -> None:
+    route, answers = box.fakes.route, [code]
+
+    def once(asked, headers, body):
+        if path in asked and answers:
+            return answers.pop(), {}
+        return route(asked, headers, body)
+
+    monkeypatch.setattr(box.fakes, "route", once)
+    assert box(agent("statement-summary"))["status"] == status
+    assert not answers
+
+
 @pytest.mark.parametrize("name", ["statement-summary", "claim-triage"])
 def test_an_endless_agent_stops_at_the_step_limit(box, agent, name: str) -> None:
     box.fakes.model = lambda messages, tools: tool_call(tools[0])

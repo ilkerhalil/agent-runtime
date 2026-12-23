@@ -8,11 +8,13 @@ import json
 import sys
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlsplit
 
+import httpx
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-from docket.runtime import AgentFrozen, AgentRuntime
+from docket.runtime import AgentFrozen, AgentRuntime, ResolutionError, _default_fetch
 from docket.signers import Ed25519Signer
 from docket_runner import (
     AgentRunner,
@@ -37,7 +39,7 @@ from .content import Content
 from .engine import AgentContext, answer, build_graph, input_text, system_prompt
 from .env import BoxEnv
 from .guard import BoxError, Guard, GuardedChatModel
-from .platform import Platform, PlatformError
+from .platform import ATTEMPTS, Platform, PlatformError
 from .tool_search import offered_tools
 from .workspace import Workspace, repo_of
 
@@ -51,6 +53,38 @@ def verifier(jwks: str) -> Ed25519Signer:
         for key in json.loads(jwks)["keys"]
     }
     return Ed25519Signer(verify_keys=keys)
+
+
+def _retried[T](read: Callable[[], T], unanswered: Callable[[Exception], bool]) -> T:
+    """One stalled connection must not fail the run. Only for reads; a refusal is final."""
+    for attempt in range(1, ATTEMPTS):
+        try:
+            return read()
+        except (package.PackageError, ResolutionError) as exc:
+            if not unanswered(exc):
+                raise
+        time.sleep(attempt)
+    return read()
+
+
+def fetch_package(url: str, token: str) -> bytes:
+    def unanswered(exc: Exception) -> bool:
+        cause = exc.__cause__
+        if isinstance(cause, httpx.HTTPStatusError):
+            return cause.response.status_code >= 500
+        return isinstance(cause, httpx.HTTPError)
+
+    return _retried(lambda: package.fetch(url, token), unanswered)
+
+
+def fetch_registry(url: str, api_key: str, timeout: float) -> dict[str, Any]:
+    def unanswered(exc: Exception) -> bool:
+        # The freeze list is read again and again and has its own limit for a stale copy.
+        status = getattr(exc, "status", None)
+        return "/resolve?" in url and (status is None or status >= 500)
+
+    found: dict[str, Any] = _retried(lambda: _default_fetch(url, api_key, timeout), unanswered)
+    return found
 
 
 class Run:
@@ -79,7 +113,7 @@ class Run:
         url = f"{env.gateway_url}/{env.package_ref}"
         if env.package_ref != package.package_ref(env.package_digest):
             raise package.PackageError("package_invalid", "PACKAGE_REF does not match the digest")
-        files = package.read_archive(package.fetch(url, env.run_token), env.package_digest)
+        files = package.read_archive(fetch_package(url, env.run_token), env.package_digest)
         spec = package.read_spec(files, env.tenant, env.agent, env.version)
         _check_engine(spec, env)
         root = env.work_dir / "package"
@@ -94,6 +128,7 @@ class Run:
             api_key=env.run_token,
             tenant=env.tenant,
             cache_dir=env.work_dir / "cache",
+            fetch=fetch_registry,
             verifier=keys,
             grant_verifier=keys,
         )

@@ -151,9 +151,10 @@ gateway (tool step minus the fake tool's own time), run time, and errors by code
 is the page's rough formula, `model pods x parallel requests per pod / share of time in model`.
 
 The script shows that the measurement works; numbers from a laptop and fakes are not capacity.
-On the laptop, with other work running, a box at 5 parallel sometimes stalled for about 10 s
-between two of its requests and in some runs failed with `mcp_error` or `manifest_rejected`
-(0 to 3 of 30); the cause is not known and has to be watched in the cluster.
+On the laptop a connection of a container to the host sometimes stalls for longer than the
+box's 10 s timeout (1 of 90 runs at 5 parallel on a quiet machine). The box therefore repeats
+its reads: package, signed manifest and run input, three attempts. Tool calls are not
+repeated, a stalled one is an error the model sees.
 To be measured in the company cluster:
 
 - the company model through the real LiteLLM and vLLM: model wait, queue length and KV cache use

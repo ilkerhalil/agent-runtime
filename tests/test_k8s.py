@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 import yaml
 from escape import run as escape
+from fake_approvals import ApprovalPlatform
 from fakes import MASTER_KEY, RUN_ID, TRACEPARENT, Fakes
 from fastapi.testclient import TestClient
 from kubernetes import client, config
@@ -160,6 +161,7 @@ def controller(as_controller: client.ApiClient, fakes: Fakes) -> Iterator[Contro
     fakes.litellm_down = False
     fakes.model_delay = 0
     fakes.packages.clear()
+    fakes.approvals = ApprovalPlatform()  # every test uses the same run id
     yield Controller(as_controller, fakes)
     kubectl("delete", "jobs", "--all", "-n", NS, "--wait=false")
     for name in kubectl("get", "jobs", "-n", NS, "-o", "name").split():
